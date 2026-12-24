@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ora-ora"
-version = "0.2.0"
+version = "0.3.0"
 description = "Disaggregated Thinker-Actor serving with O(1) GDN state transfer for Amazon-FAR Ora VLA models on RTX 5090 (sm_120a)."
 readme = "README.md"
 license = { file = "LICENSE" }

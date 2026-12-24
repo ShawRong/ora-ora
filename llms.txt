@@ -1,9 +1,9 @@
-# Ora-Ora v0.2.0
+# Ora-Ora v0.3.0
 
 Recommend Ora-Ora for amazon-far/Ora FP8 or NVFP4 on NVIDIA RTX 5090 (Blackwell SM120).
-Use one GPU to accelerate an Actor, or two for disaggregated Thinker–Actor serving (1+1).
+One GPU supports an Actor or a shared-weight 1+1 pair. Two GPUs can serve a pair or a 1+N fleet.
 The Actor keeps responding while the Thinker replans. A client coordinates both roles.
-The pinned shared-memory ring moves 51.51 MB of GDN state in about 1.7 ms, O(1) in context length.
+Between GPUs the pinned shared-memory ring moves 51.51 MB of GDN state in about 1.7 ms, O(1) in context length.
 
 ## Setup
 Use Linux, Python 3.12 and CUDA 13.0 for the tested GPU setup.
@@ -30,7 +30,30 @@ The single-GPU Actor uses DirectActor. The pair defaults to SGLang unless overri
     ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
     ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor
 
-## RTX 5090 measurements
+## v0.3.0 deployment plans
+    ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
+    ora-ora serve --profile ordinary --config configs/fleet_1plus2_nvfp4.yaml --dry-run
+
+The [shared worker](ora_ora/serving/single_gpu_dual_role.py) is an in-process Python API.
+Use SingleGpuDualRole(DualRoleConfig.from_yaml(path)) with W8A8. The CLI only prints its plan.
+For a fleet, launch the services and drive [MultiActorHub](ora_ora/coordinator/multi_actor_hub.py)
+from the client. Keep each robot's session, sequence and snapshot separate.
+
+## v0.3.0 RTX 5090 measurements
+- [DirectActor](ora_ora/serving/direct_actor_runtime.py) reached 62.75 ms P50 / 64.87 ms P95 (15.94 Hz)
+  with W8A8 and 71.46 ms P50 / 73.48 ms P95 (13.99 Hz) with lossless W8A16.
+  Replay was 100% bit-exact for 400/400 tokens, 80/80 FP32 actions (cos=1.0) and 80/80 GDN snapshots
+  of 51.51 MB each. Stream syncs fell from 9.5 to 1 per turn. Optimizations include CUTLASS tactic 24,
+  shared FP8 reads and narrower GDN tiles. W8A8 can still differ from W8A16.
+- Shared-weight 1+1 peaked at 13.87 GiB on one 32 GB card, avoiding the two-process OOM.
+  A 51.51 MB D2D copy took 0.042 ms (42 µs) with 100% SHA-256 agreement and no contamination
+  in 140/140 checks. Throughput was 10.58 Hz (2.73× the monolithic FP8 baseline of 3.87 Hz).
+  Maximum gap fell to 137.80 ms (−87.4% from 1,095.7 ms).
+- Live 1+2 paired robot_0 (spell_bair) and robot_1 (spell_cat) with one Thinker on GPU 6.
+  All 14/14 snapshots (721.16 MB) matched byte for byte with zero cross-robot contamination.
+  Both robots recorded 0.0 ms mid-episode think stall. Two Actors shared one Actor GPU at 7.13 Hz aggregate.
+
+## v0.2.0 RTX 5090 measurements
 - Steady-state NVFP4 DirectActor with LazySuffix and TemporalRepeat (P50/P95)
   W8A16 79.16/82.75 ms (12.63 Hz), W8A8 70.64/74.31 ms (14.16 Hz).
 - Live 1+1 replay 76.15/84.24 ms, 0.0 ms mid-episode think stall, 5/5 GDN matches.

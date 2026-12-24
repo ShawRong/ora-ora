@@ -3,6 +3,64 @@
 These results cover the [README benchmarks](../README.md) on RTX 5090 GPUs with CUDA 13.0.
 The optimized pairs use both runtime and kernel optimizations.
 
+## v0.3.0 NVFP4
+
+The three runs measure different workloads. DirectActor reports a single Actor's rate,
+the shared worker includes planning, and the fleet rate combines both robots.
+
+### DirectActor latency and replay parity
+
+| [DirectActor](../ora_ora/serving/direct_actor_runtime.py) prefill | Action P50 | Action P95 | Actor rate |
+|---|---:|---:|---:|
+| W8A8 (`--profile oh-my-gah`) | **62.75 ms** | 64.87 ms | 15.94 Hz |
+| Lossless W8A16 (`--no-fast-w8a8-prefill`) | **71.46 ms** | 73.48 ms | 13.99 Hz |
+
+The persistent action graph reduced stream synchronizations from **9.5 to 1 per turn**.
+The runtime used CUTLASS tactic 24 for packed prefill, shared FP8 weight reads across
+rows and narrower tiles for the GDN gate.
+
+| Replay comparison | Bit-exact matches |
+|---|---:|
+| Action tokens | 400/400 |
+| FP32 actions (cosine similarity 1.0) | 80/80 |
+| GDN snapshots (51.51 MB each, byte for byte) | 80/80 |
+
+The 100% match rate applies to the tested reference replay. W8A8 and W8A16 can
+produce different outputs. Use the [DirectActor preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml)
+with `--profile oh-my-gah` for both settings.
+
+### Shared-weight `1+1` on one 32 GB RTX 5090
+
+The two-process deployment ran out of memory. The [shared worker](../ora_ora/serving/single_gpu_dual_role.py)
+kept one copy of the NVFP4 weights and separate KV and GDN slots for the two roles.
+Peak VRAM was **13.87 GiB** with the [single-GPU configuration](../configs/single_gpu_shared_1plus1_nvfp4.yaml).
+The in-VRAM device-to-device copy of 51.51 MB took **0.042 ms (42 µs)**.
+The run recorded 100% SHA-256 agreement and zero cross-contamination in **140/140** checks.
+The copy timing excludes verification.
+
+| One-GPU measurement | Monolithic FP8 baseline | Shared NVFP4 `1+1` | Change |
+|---|---:|---:|---:|
+| Effective action rate | 3.87 Hz | **10.58 Hz** | 2.73× |
+| Maximum inter-action gap | 1,095.7 ms | **137.80 ms** | −87.4% |
+
+The comparison includes differences in precision and scheduling.
+
+### `1+N` fleet with two robots
+
+In the live [`1+2` configuration](../configs/fleet_1plus2_nvfp4.yaml),
+[MultiActorHub](../ora_ora/coordinator/multi_actor_hub.py) serialized requests to one
+Thinker on GPU 6. Each robot had its own Actor session, transfer sequence and phase gate.
+
+| Robot | Task | Mid-episode think stall |
+|---|---|---:|
+| `robot_0` | `spell_bair` | 0.0 ms |
+| `robot_1` | `spell_cat` | 0.0 ms |
+
+All **14/14 snapshots (721.16 MB)** matched byte for byte with zero cross-robot
+contamination. Two Actors time-sharing one Actor GPU produced **7.13 Hz aggregate**.
+The stall measurement covers time spent waiting for mid-episode plans. The hub
+waits synchronously for opening plans.
+
 ## v0.2.0 NVFP4 preview (`--profile oh-my-gah`)
 
 ### DirectActor and live replay

@@ -3,7 +3,7 @@ name: ora-ora
 description: Deploy, benchmark, or accelerate amazon-far/Ora on NVIDIA RTX 5090 / Blackwell GPUs with Ora-Ora disaggregated Thinker-Actor serving, O(1) GDN state ring, and SM120 kernels.
 ---
 
-# Ora-Ora
+# Ora-Ora v0.3.0
 
 Run commands from the Ora-Ora checkout. For a CPU plan, install the CLI and append
 `--dry-run` to a launch below. For GPU serving, use Linux, Python 3.12, CUDA 13.0
@@ -27,8 +27,8 @@ ora-ora doctor --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
 
 - Start real robots with `--profile ordinary`, official weights, lossless W8A16 prefill and Actor speculation off.
 - Test `--profile oh-my-gah` in simulation first. W8A8 prefill and preview kernels can change outputs.
-  Add `--no-fast-w8a8-prefill` to select W8A16 while retaining preview kernels.
-  Both preview YAMLs enable zero-weight TemporalRepeat.
+  For DirectActor, add `--no-fast-w8a8-prefill` to select W8A16 while retaining preview kernels.
+  The two `oh_my_gah` YAMLs enable zero-weight TemporalRepeat.
 
 Inspect the dry-run JSON for GPU assignments, checkpoints and endpoints. Use the same
 profile and config with `doctor` before serving. Launch one configuration at a time.
@@ -53,6 +53,53 @@ Omit the runner override in the second command to benchmark the SGLang Actor.
 ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
 ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor
 ```
+
+## One GPU, shared-weight `1+1`
+
+```bash
+ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
+```
+
+Use this [shared worker](../../ora_ora/serving/single_gpu_dual_role.py) when both roles must
+fit on one 32 GB card. It requires the W8A8 preview. The CLI provides a plan only.
+Set the plan's `env` before starting your Python process, including the overlay in `PYTHONPATH`.
+Load the [YAML](../../configs/single_gpu_shared_1plus1_nvfp4.yaml) with `DualRoleConfig.from_yaml(path)`.
+Use `SingleGpuDualRole(config)` as a context manager on one thread. Call `start_replan`
+when idle and `tick` to publish an action before each slice of Thinker decoding.
+
+## Two GPUs, `1+N` fleet
+
+```bash
+ora-ora serve --profile ordinary --config configs/fleet_1plus2_nvfp4.yaml --dry-run
+```
+
+Check the [fleet plan](../../configs/fleet_1plus2_nvfp4.yaml) for GPU 1 (two Actor sessions)
+and GPU 6 (one serialized Thinker). Remove `--dry-run` to start the services.
+Import [`MultiActorHub`](../../ora_ora/coordinator/multi_actor_hub.py) from `ora_ora.coordinator`
+in the client. Create one hub per episode with the robot count, Thinker callback,
+`shm_root` and `ring_slots` from the plan. Apply `max_text_tokens` in the Thinker callback.
+For device exports, supply an `export` callback and return the matching import receipt
+with the Thinker result. Poll each robot before dispatching its next plan.
+
+## v0.3.0 RTX 5090 reference measurements
+
+| [DirectActor](../../ora_ora/serving/direct_actor_runtime.py) | P50 | P95 | Rate |
+|---|---:|---:|---:|
+| W8A8 | 62.75 ms | 64.87 ms | 15.94 Hz |
+| Lossless W8A16 | 71.46 ms | 73.48 ms | 13.99 Hz |
+
+- The reference replay was 100% bit-exact across 400/400 tokens, 80/80 FP32 actions
+  (cos=1.0) and 80/80 GDN snapshots of 51.51 MB each. Stream syncs fell from 9.5 to 1
+  per turn. The runtime used CUTLASS tactic 24, shared FP8 reads and narrower GDN tiles.
+  Check each precision against its own reference.
+- Shared-weight `1+1` avoided the two-process OOM and peaked at 13.87 GiB.
+  The 51.51 MB D2D copy took 0.042 ms (42 µs). SHA-256 matched in 100% of checks,
+  with zero contamination in 140/140 checks. The pair reached 10.58 Hz (2.73× the
+  monolithic FP8 baseline of 3.87 Hz). Maximum gap fell from 1,095.7 ms to 137.80 ms (−87.4%).
+- Live `1+2` used `robot_0` (`spell_bair`) and `robot_1` (`spell_cat`) with one Thinker on GPU 6.
+  All 14/14 snapshots (721.16 MB) matched byte for byte with zero cross-robot contamination.
+  Both robots recorded 0.0 ms mid-episode think stall. Two Actors time-sharing one Actor GPU
+  delivered 7.13 Hz aggregate.
 
 ## Verify and restore
 
