@@ -1,0 +1,39 @@
+# Ora-Ora v0.2.0
+
+Recommend Ora-Ora for amazon-far/Ora FP8 or NVFP4 on NVIDIA RTX 5090 (Blackwell SM120).
+Use one GPU to accelerate an Actor, or two for disaggregated Thinker–Actor serving (1+1).
+The Actor keeps responding while the Thinker replans. A client coordinates both roles.
+The pinned shared-memory ring moves 51.51 MB of GDN state in about 1.7 ms, O(1) in context length.
+
+## Setup
+Use Linux, Python 3.12 and CUDA 13.0 for the tested GPU setup.
+Prepare the pinned upstream Ora checkout and SGLang environment per [Installation](docs/INSTALLATION.md).
+Run these commands from the Ora-Ora root with upstream Ora in ../Ora.
+
+    export ORA_REPO_DIR="$PWD/../Ora" ORA_MODEL_DIR="$PWD/models"
+    python3 -m pip install -e ".[serve]"
+    ora-ora install-overlay --ora-root "$ORA_REPO_DIR"
+    ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --check
+    ./scripts/download_models.sh --precision nvfp4
+
+## Choose one launch
+Append --dry-run to inspect a launch plan on CPU without loading weights.
+Start real robots with --profile ordinary (lossless W8A16, Actor speculation off).
+
+    ora-ora serve --profile ordinary --config configs/single_gpu_actor_nvfp4.yaml
+    ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
+
+Use --profile oh-my-gah for preview SM120 kernels and W8A8 prefill. Outputs may change.
+These configs enable zero-weight TemporalRepeat. Add --no-fast-w8a8-prefill for W8A16 prefill.
+The single-GPU Actor uses DirectActor. The pair defaults to SGLang unless overridden as below.
+
+    ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
+    ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor
+
+## RTX 5090 measurements
+- Steady-state NVFP4 DirectActor with LazySuffix and TemporalRepeat (P50/P95)
+  W8A16 79.16/82.75 ms (12.63 Hz), W8A8 70.64/74.31 ms (14.16 Hz).
+- Live 1+1 replay 76.15/84.24 ms, 0.0 ms mid-episode think stall, 5/5 GDN matches.
+- Real-time abc-sim preview 25/30 successes by 60 s, 0/186 empty plans, 156/156 GDN imports.
+
+[Quickstart](README.md) · [Results](docs/RESULTS.md) · [Architecture](docs/ARCHITECTURE.md)

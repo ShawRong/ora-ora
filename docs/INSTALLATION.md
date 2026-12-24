@@ -64,8 +64,8 @@ Path checks cannot authenticate weights or confirm available GPU memory.
 
 `ordinary` uses W8A16 prefill by default. `--fast-w8a8-prefill` opts into W8A8 for one launch.
 For the experimental W8A8 profile, pass `--profile oh-my-gah` to both `doctor` and `serve`.
-Actor speculation is off by default. Enabling `--mtp-drafter` requires the experimental profile
-and a compatible checkpoint supplied separately.
+The two `oh_my_gah` configs enable `--mtp-drafter temporal_repeat` without a learned drafter checkpoint.
+Other configs disable Actor speculation by default. Learned drafters require a separate checkpoint.
 
 The pair configurations use `pinned_shm`. The `--transport auto` option selects the same
 ring. For the file-backed fallback, set `ORA_GDN_V2_SHM_DIR` to a writable directory
