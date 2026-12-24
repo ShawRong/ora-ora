@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,9 @@ import sys
 from typing import Any
 
 from ora_ora.connectors import VALID_TRANSPORTS
+from ora_ora.coordinator.multi_actor_hub import RobotPolicy
 from ora_ora.serving.mtp_action_drafter import is_temporal_repeat
+from ora_ora.serving.single_gpu_dual_role import DualRoleConfig
 from ora_ora.coordinator.bounded_wait import (
     VALID_BRIDGES,
     VALID_PRECISIONS,
@@ -53,7 +55,8 @@ PRECISION_DEFAULTS: dict[str, dict[str, str]] = {
     },
 }
 
-_ALLOWED_TOP_KEYS = {"name", "profile", "target_arch", "actor", "thinker", "gdn_bridge", "coordinator"}
+_METADATA_KEYS = {"name", "profile", "target_arch"}
+_ALLOWED_TOP_KEYS = _METADATA_KEYS | {"actor", "thinker", "gdn_bridge", "coordinator", "fleet"}
 _ALLOWED_ACTOR_KEYS = {
     "runner_mode",
     *PREVIEW_KERNELS,
@@ -292,6 +295,7 @@ class ThinkerRoleConfig:
     vit_fp8: bool = True
     fused_norm_nvfp4: bool = True
     fp8_dual_pass: bool = True
+    max_text_tokens: int | None = None
 
 
 @dataclass
@@ -301,6 +305,56 @@ class GdnBridgeConfig:
     gdn_mode: str = "correct"
     export_mode: str = "on_demand"
     verify_checksum: bool = True
+    shm_root: str | None = None
+
+
+def _serving_pythonpath(serve_script: str, preview: bool) -> str:
+    serving = Path(serve_script).parent
+    paths = [serving / "overlay", Path(__file__).resolve().parent.parent]
+    if preview:
+        paths.extend((serving, serving.parent.parent))
+    return os.pathsep.join(map(str, paths))
+
+
+@dataclass
+class SharedWorkerDeployment:
+    name: str
+    shared_worker: DualRoleConfig
+    profile: str = "P2_single_gpu_shared"
+    target_arch: str = "sm_120a"
+
+    def configured_checkpoints(self) -> list[str]:
+        return [str(self.shared_worker.checkpoint)]
+
+    def validate(self) -> None:
+        checkpoint = self.shared_worker.checkpoint
+        if not isinstance(checkpoint, str) or not checkpoint.strip():
+            raise ValueError("shared_worker.checkpoint must be a nonempty path")
+        if self.profile != "P2_single_gpu_shared" or self.target_arch != "sm_120a":
+            raise ValueError("shared_worker requires P2_single_gpu_shared on sm_120a")
+
+    def build_launch_plan(
+        self, *, runtime_profile: str = "ordinary", fast_w8a8_prefill: bool | None = None,
+        ora_serve_script: str = "serving/sglang/serve.py",
+    ) -> dict[str, Any]:
+        self.validate()
+        actor = self.shared_worker.actor_config()
+        if runtime_profile != actor.profile or fast_w8a8_prefill is False:
+            raise ValueError("SingleGpuDualRole requires --profile oh-my-gah with W8A8 prefill")
+        return {
+            "name": self.name, "profile": self.profile, "target_arch": self.target_arch,
+            "runtime_profile": runtime_profile, "deployment_mode": "single_gpu_shared_1plus1",
+            "profile_notice": "oh-my-gah uses W8A8 prefill. Outputs may differ from W8A16.",
+            "deployment_notice": "Use SingleGpuDualRole with DualRoleConfig in your Python control loop.",
+            "gpu_topology": {"required_gpus": 1, "colocated_single_gpu": True,
+                             "serialized_startup_required": False, "min_vram_gb_per_gpu": 32,
+                             "actor_gpu_id": 0, "thinker_gpu_id": 0},
+            "requires_ora_ora_overlay": True,
+            "runtime": "ora_ora.serving.single_gpu_dual_role.SingleGpuDualRole",
+            "shared_worker": asdict(self.shared_worker),
+            "env": {**actor.environment(), "PYTHONPATH": _serving_pythonpath(ora_serve_script, True)},
+            "gdn_bridge": {"enabled": True, "transport": "d2d"},
+        }
 
 
 @dataclass
@@ -323,6 +377,8 @@ class DeploymentConfig:
             "max_phase_defers": 3,
         }
     )
+
+    fleet: dict[str, Any] | None = None
 
     @property
     def is_colocated_single_gpu(self) -> bool:
@@ -347,6 +403,8 @@ class DeploymentConfig:
         return None
 
     def validate(self) -> dict[str, Any]:
+        if self.fleet is not None:
+            self._validate_fleet()
         if self.actor.runner_mode not in ACTOR_RUNNERS:
             raise ValueError(f"Invalid actor.runner_mode={self.actor.runner_mode!r}")
         if self.actor.precision not in VALID_PRECISIONS:
@@ -382,6 +440,32 @@ class DeploymentConfig:
                     "exceeds safe 0.95 budget on 32 GB GPU"
                 )
         return validate_asymmetric_precision_pair(self.actor.precision, self.thinker.precision)
+
+    def _validate_fleet(self) -> None:
+        fleet = self.fleet
+        if not isinstance(fleet, dict) or self.profile != "fleet_1plusN":
+            raise ValueError("fleet requires a mapping and the fleet_1plusN profile")
+        _reject_unknown_keys("fleet", fleet, {"robots", "dispatch", "max_pending_per_robot"})
+        ids = fleet.get("robots")
+        if not isinstance(ids, list) or len(ids) < 2 or ids != [f"robot_{i}" for i in range(len(ids))]:
+            raise ValueError("fleet.robots must start with robot_0, robot_1 and be consecutive")
+        limit = fleet.get("max_pending_per_robot")
+        if fleet.get("dispatch") != "deadline_fifo" or type(limit) is not int or limit != 1:
+            raise ValueError("MultiActorHub requires deadline_fifo and one pending plan per robot")
+        if not self.thinker.enabled or self.actor.runner_mode != "sglang" or (
+            self.actor.max_clients is not None and self.actor.max_clients < len(ids)
+        ):
+            raise ValueError("Fleet requires a Thinker and an SGLang Actor with capacity for every robot")
+        tokens = self.thinker.max_text_tokens
+        if type(tokens) is not int or not 0 < tokens <= self.thinker.max_context_tokens:
+            raise ValueError("Fleet thinker.max_text_tokens must fit the Thinker context")
+        bridge = self.gdn_bridge
+        if (bridge.transport != "pinned_shm" or bridge.gdn_mode != "correct" or not bridge.verify_checksum
+                or not 2 <= bridge.ring_slots <= 32 or not isinstance(bridge.shm_root, str) or not bridge.shm_root.strip()):
+            raise ValueError("Fleet requires a checked pinned_shm bridge with shm_root and 2–32 slots")
+        if not self.sync_opening_think or self.bridge_policy != "hybrid_open_fresh":
+            raise ValueError("MultiActorHub requires a synchronous opening and hybrid_open_fresh")
+        RobotPolicy(w_wait_ms=self.w_wait_ms)
 
     def apply_overrides(
         self,
@@ -501,13 +585,7 @@ class DeploymentConfig:
         }
         py_bin = python_executable or sys.executable
         cross_gpu_gdn = self.thinker.enabled and self.gdn_bridge.gdn_mode != "off"
-        overlay_dir = str(Path(ora_serve_script).parent / "overlay")
-        pkg_parent = str(Path(__file__).resolve().parent.parent)
-        pypath_entries = [overlay_dir, pkg_parent]
-        if preview:
-            serving_dir = Path(ora_serve_script).parent
-            pypath_entries += [str(serving_dir), str(serving_dir.parent.parent)]
-        base_pythonpath = os.pathsep.join(pypath_entries)
+        base_pythonpath = _serving_pythonpath(ora_serve_script, preview)
 
         actor_env: dict[str, str] = {
             **profile_env,
@@ -700,6 +778,13 @@ class DeploymentConfig:
                 "cmd": thinker_cmd,
             }
 
+        if self.fleet is not None:
+            plan["deployment_mode"] = "fleet_1plusN"
+            plan["fleet"] = dict(self.fleet)
+            plan["thinker"]["max_text_tokens"] = self.thinker.max_text_tokens
+            plan["gdn_bridge"]["shm_root"] = self.gdn_bridge.shm_root
+            plan["coordinator"]["class"] = "ora_ora.coordinator.MultiActorHub"
+            plan["deployment_notice"] = "Drive the Actor sessions and serialized Thinker with MultiActorHub."
         if preview:
             plan["actor"]["runner_mode"] = self.actor.runner_mode
             for key, role in (("actor", self.actor), ("thinker", self.thinker)):
@@ -714,10 +799,23 @@ def load_deployment_config(
     path: str | Path,
     *,
     env: dict[str, str] | None = None,
-) -> DeploymentConfig:
+) -> DeploymentConfig | SharedWorkerDeployment:
     """Load, interpolate environment variables, and strictly validate an ORA-ORA YAML config."""
     raw = expand_env_vars(load_raw_yaml(path), env=env)
+    if "shared_worker" in raw or raw.get("profile") == "P2_single_gpu_shared":
+        _reject_unknown_keys("root", raw, _METADATA_KEYS | {"shared_worker"})
+        raw.setdefault("name", Path(path).stem)
+        worker = raw.pop("shared_worker", None)
+        try:
+            shared = SharedWorkerDeployment(shared_worker=DualRoleConfig(**worker), **raw)
+        except TypeError as exc:
+            raise ValueError(f"Invalid shared_worker configuration: {exc}") from exc
+        shared.validate()
+        return shared
     _reject_unknown_keys("root", raw, _ALLOWED_TOP_KEYS)
+    is_fleet = "fleet" in raw or raw.get("profile") == "fleet_1plusN"
+    if is_fleet and not isinstance(raw.get("fleet"), dict):
+        raise ValueError("fleet must be a mapping")
 
     act_d = dict(raw.get("actor") or {})
     _reject_unknown_keys("actor", act_d, _ALLOWED_ACTOR_KEYS)
@@ -725,10 +823,10 @@ def load_deployment_config(
     _reject_unknown_keys("actor.mtp_drafter", mtp_d, _ALLOWED_MTP_KEYS)
 
     thk_d = dict(raw.get("thinker") or {})
-    _reject_unknown_keys("thinker", thk_d, _ALLOWED_THINKER_KEYS)
+    _reject_unknown_keys("thinker", thk_d, _ALLOWED_THINKER_KEYS | ({"max_text_tokens"} if is_fleet else set()))
 
     gdn_d = dict(raw.get("gdn_bridge") or {})
-    _reject_unknown_keys("gdn_bridge", gdn_d, _ALLOWED_GDN_KEYS)
+    _reject_unknown_keys("gdn_bridge", gdn_d, _ALLOWED_GDN_KEYS | ({"shm_root"} if is_fleet else set()))
 
     coord_d = dict(raw.get("coordinator") or {})
     _reject_unknown_keys("coordinator", coord_d, _ALLOWED_COORD_KEYS)
@@ -785,6 +883,7 @@ def load_deployment_config(
     )
 
     thinker_cfg = ThinkerRoleConfig(
+        max_text_tokens=thk_d.get("max_text_tokens"),
         **{flag: thk_d.get(flag, True) for flag in PREVIEW_KERNELS},
         enabled=bool(thk_d.get("enabled", True)),
         gpu_id=int(thk_d.get("gpu_id", 1)),
@@ -811,6 +910,7 @@ def load_deployment_config(
     )
 
     gdn_cfg = GdnBridgeConfig(
+        shm_root=gdn_d.get("shm_root"),
         transport=str(gdn_d.get("transport", "pinned_shm")).lower(),
         ring_slots=int(gdn_d.get("ring_slots", 4)),
         gdn_mode=str(raw_gdn_mode).lower(),
@@ -819,6 +919,7 @@ def load_deployment_config(
     )
 
     cfg = DeploymentConfig(
+        fleet=raw.get("fleet"),
         name=str(raw.get("name", Path(path).stem)),
         profile=str(raw.get("profile", "P2_pair_2gpu")),
         target_arch=str(raw.get("target_arch", "sm_120a")),

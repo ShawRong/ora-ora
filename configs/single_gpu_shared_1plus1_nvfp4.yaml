@@ -1,0 +1,11 @@
+# One DirectActor worker, two resident slots. Load with DualRoleConfig.from_yaml.
+name: single_gpu_shared_1plus1_nvfp4
+profile: P2_single_gpu_shared
+target_arch: sm_120a
+shared_worker:
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  mem_fraction_static: 0.65
+  actor_context_tokens: 4096
+  thinker_context_tokens: 24576
+  think_tokens: 32
+  tokens_per_yield: 4

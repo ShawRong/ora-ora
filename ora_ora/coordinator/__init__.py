@@ -1,4 +1,4 @@
-"""1+1 Thinker+Actor bounded-wait coordinator and Staleness/Phase Gate."""
+"""Bounded-wait coordination and phase gates for pairs and fleets."""
 
 from ora_ora.coordinator.bounded_wait import (
     VALID_BRIDGES,
@@ -10,6 +10,7 @@ from ora_ora.coordinator.bounded_wait import (
     sanitize_thought,
     validate_asymmetric_precision_pair,
 )
+from ora_ora.coordinator.multi_actor_hub import MultiActorHub
 from ora_ora.coordinator.phase_gate import (
     PendingThought,
     PhaseGateConfig,
@@ -22,6 +23,7 @@ __all__ = [
     "VALID_PRECISIONS",
     "BoundedWaitCoordinator",
     "CoordinatorConfig",
+    "MultiActorHub",
     "PendingThought",
     "PhaseGateConfig",
     "PhaseGateDecision",

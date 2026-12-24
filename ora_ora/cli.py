@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from ipaddress import IPv4Address, IPv6Address
 import json
 import os
@@ -18,7 +19,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ora_ora import __version__
-from ora_ora.config import ACTOR_RUNNERS, PREVIEW_KERNELS, RUNTIME_PROFILES, DeploymentConfig, load_deployment_config
+from ora_ora.config import (
+    ACTOR_RUNNERS, PREVIEW_KERNELS, RUNTIME_PROFILES, DeploymentConfig, SharedWorkerDeployment, load_deployment_config,
+)
 from ora_ora.connectors import CANONICAL_ORA_GDN_SPEC, VALID_TRANSPORTS, select_transport
 from ora_ora.coordinator import VALID_PRECISIONS
 from ora_ora.serving import (
@@ -136,6 +139,21 @@ def _cmd_install_overlay(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         cfg = load_deployment_config(args.config) if args.config else DeploymentConfig()
+        if isinstance(cfg, SharedWorkerDeployment):
+            if not args.dry_run:
+                raise ValueError("Use --dry-run for the plan or run SingleGpuDualRole in your Python control loop")
+            precisions = (args.precision, args.actor_precision, args.thinker_precision)
+            if (args.actor_runner or args.actor_checkpoint or args.thinker_checkpoint or args.mtp_drafter
+                    or args.transport or args.w_wait_ms is not None or args.wait_ready
+                    or any(p not in (None, "nvfp4") for p in precisions)):
+                raise ValueError("Shared NVFP4 worker accepts --model-dir and no separate server overrides")
+            if args.model_dir:
+                cfg.shared_worker = replace(cfg.shared_worker, checkpoint=str(Path(args.model_dir) / "policy-nvfp4"))
+            plan = cfg.build_launch_plan(ora_serve_script=_resolve_serve_script(args), runtime_profile=args.profile,
+                                         fast_w8a8_prefill=args.fast_w8a8_prefill)
+            print(f"[ora-ora] {plan['profile_notice']} {plan['deployment_notice']}", file=sys.stderr)
+            print(json.dumps(plan, indent=2))
+            return 0
     except ValueError as exc:
         print(f"[ora-ora] {exc}", file=sys.stderr)
         return 2
@@ -255,7 +273,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(json.dumps({"ready": False, "error": str(exc)}))
             return 1
-        transport = cfg.gdn_bridge.transport if plan["gdn_bridge"]["enabled"] else None
+        bridge = plan["gdn_bridge"]
+        transport = bridge["transport"] if bridge["enabled"] and bridge["transport"] != "d2d" else None
         gpu_topology = dict(plan["gpu_topology"])
         deployment_notice = plan.get("deployment_notice")
         rt = inspect_serving_runtime(

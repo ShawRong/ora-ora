@@ -1,0 +1,67 @@
+# One Actor service with two private streaming sessions and one serialized Thinker.
+name: fleet_1plus2_nvfp4
+profile: fleet_1plusN
+target_arch: sm_120a
+
+fleet:
+  robots: [robot_0, robot_1]
+  dispatch: deadline_fifo
+  max_pending_per_robot: 1
+
+actor:
+  gpu_id: 1
+  host: 127.0.0.1
+  port: 31641
+  max_clients: 2
+  max_context_tokens: 24576
+  mem_fraction_static: 0.80
+  precision: nvfp4
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  quantization: modelopt_fp4
+  fp4_gemm_backend: flashinfer_cutlass
+  external_model_package: ora_sglang_mixed
+  action_only: true
+  evict_action_kv: true
+  vision_attention: fa4
+  vision_graph: false
+  gdn_prefill_graph: false
+  opt_kernels: true
+
+thinker:
+  enabled: true
+  gpu_id: 6
+  host: 127.0.0.1
+  port: 31646
+  max_clients: 2
+  max_context_tokens: 24576
+  max_text_tokens: 96
+  mem_fraction_static: 0.80
+  precision: nvfp4
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  dflash2_checkpoint: ${ORA_MODEL_DIR:-./models}/dflash2-nvfp4
+  quantization: modelopt_fp4
+  fp4_gemm_backend: flashinfer_cutlass
+  external_model_package: ora_sglang_mixed
+  think_only: true
+  vision_attention: fa4
+  vision_graph: false
+  opt_kernels: true
+
+gdn_bridge:
+  transport: pinned_shm
+  shm_root: /dev/shm/ora_ora_gdn
+  ring_slots: 4
+  gdn_mode: correct
+  export_mode: on_demand
+  verify_checksum: true
+
+coordinator:
+  sync_opening_think: true
+  w_wait_ms: 0.0
+  bridge_policy: hybrid_open_fresh
+  phase_gate:
+    enabled: true
+    max_stale_chunks: 8
+    joint_delta_thresh: 0.85
+    motion_defer_thresh: 0.35
+    max_phase_defers: 3

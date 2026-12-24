@@ -10,14 +10,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
-from functools import wraps
+import ctypes as ct
+from functools import cache, partial, wraps
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import tempfile
 import time
 from typing import Any, Callable, Sequence
+
+_LIVE_ROWS = 917
+_PREFILL_BUCKET = 928
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,9 @@ class DirectActorConfig:
     ring_slots: int = 4
     verify_checksum: bool = True
     fast_w8a8_prefill: bool | None = None
+    persistent_action_graph: bool = True
+    # Approximate action prefill only. Never enable for bit-exact replay.
+    fp8_fp16acc_prefill: bool = False
 
     def __post_init__(self) -> None:
         if self.profile not in ("ordinary", "oh-my-gah"):
@@ -42,11 +50,17 @@ class DirectActorConfig:
             raise ValueError("mem_fraction must be in [0.05, 0.95]")
         if not 2 <= self.ring_slots <= 16:
             raise ValueError("ring_slots must be in [2, 16]")
+        if self.fp8_fp16acc_prefill and (self.w8a8 or not (
+                self.persistent_action_graph and self.lazy_suffix and self.temporal_repeat)):
+            raise ValueError("Dual-pass FP8 requires the W8A16 persistent action graph")
+
+    @property
+    def w8a8(self) -> bool:
+        return self.profile == "oh-my-gah" if self.fast_w8a8_prefill is None else self.fast_w8a8_prefill
 
     # Export before Python startup if the Ora overlay is loaded by sitecustomize.
     def environment(self) -> dict[str, str]:
-        fast = self.profile == "oh-my-gah" if self.fast_w8a8_prefill is None else self.fast_w8a8_prefill
-        w8a8 = "1" if fast else "0"
+        w8a8 = "1" if self.w8a8 else "0"
         return {
             "ORA_PROFILE": self.profile,
             "PLAYGROUND_PRECISION": "mixed",
@@ -55,6 +69,7 @@ class DirectActorConfig:
             "OMNI_ATTENTION_BACKEND": "flashinfer",
             "OMNI_VISION_ATTENTION": "fa4",
             "OMNI_GDN_PREFILL_GRAPH": "1" if self.lazy_suffix or self.temporal_repeat else "0",
+            "OMNI_GDN_PREFILL_GRAPH_MAX_SEQS": "1",
             "OMNI_VISION_GRAPH": "1",
             "ORA_VISION_GRAPH_FA4": "1",
             "ORA_OPT_KERNELS": "1",
@@ -177,14 +192,98 @@ def _pick(logits, allowed):
     return allowed.index_select(0, best)
 
 
+class _PackedPrefill:
+    # Tactic numbers are specific to the FlashInfer build. Use only the two
+    # unpadded, bias-free projections of this model and only during capture.
+    def __init__(self, torch, device):
+        from flashinfer.gemm.gemm_base import get_gemm_sm120_module_cutlass_fp4
+
+        self.kernel = get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
+        self.workspace = torch.empty(40 << 20, device=device, dtype=torch.uint8)
+
+    def apply(self, layer, x, bias=None):
+        if bias is not None or not isinstance(x, tuple) or len(x[0]) != _PREFILL_BUCKET:
+            raise ValueError("Expected a prequantized action prefill")
+        q, scales = x
+        out = q.new_empty((_PREFILL_BUCKET, len(layer.weight)), dtype=layer.params_dtype)
+        inputs = [q, layer.weight.T, scales, layer.weight_scale_interleaved.T, layer.alpha,
+                  None, out, None, None, self.workspace]
+        self.kernel.forward(inputs, tactic=24)
+        return out
+
+
+class _NarrowPrefill:
+    # The GDN gate has 64 output channels. Avoid a half-empty 128-column tile.
+    def apply(self, layer, x, bias=None):
+        from ora.inference.trtllm.fp8_weights import _fp8_gemm_kernel
+
+        if bias is not None or x.shape != (_PREFILL_BUCKET, 4096) or x.stride(1) != 1:
+            raise ValueError("Unexpected GDN gate input")
+        y = x.new_empty((_PREFILL_BUCKET, 64))
+        _fp8_gemm_kernel[((len(x) + 63) // 64,)](
+            x, layer.weight, layer.row_scale, y, len(x), 64, 4096, x.stride(0),
+            64, 64, 64, 8, num_warps=4, num_stages=4)
+        return y
+
+
+class _DualProjection:
+    # Compute the 917 live rows only. Restore the graph bucket's padding for the next layer.
+    def apply(self, layer, x, bias=None):
+        from torch.nn.functional import pad
+        from ora_ora.kernels import try_fp8_linear
+
+        if x.shape != (_PREFILL_BUCKET, 4096):
+            raise ValueError("Unexpected FP8 prefill bucket")
+        result = try_fp8_linear(x[:_LIVE_ROWS].contiguous(), layer.weight, layer.row_scale, bias)
+        if result is None:
+            raise ValueError("Unsupported FP8 prefill projection")
+        return pad(result, (0, 0, 0, _PREFILL_BUCKET - _LIVE_ROWS))
+
+
+@cache
+def _shared_rows():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def project(X, W, S, Y, N: tl.constexpr, R: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+        j = tl.program_id(0) * BN + tl.arange(0, BN)
+        acc = ()
+        for r in tl.static_range(R):
+            acc += (tl.zeros((BN,), tl.float32),)
+        for step in range(4096 // BK):
+            k = step * BK + tl.arange(0, BK)
+            w = tl.load(W + j[:, None] * 4096 + k[None, :]).to(tl.float32)
+            updated = ()
+            for r in tl.static_range(R):
+                x = tl.load(X + r * 4096 + k).to(tl.float32)
+                updated += (acc[r] + tl.sum(w * x[None, :], 1),)
+            acc = updated
+        scales = tl.load(S + j)
+        for r in tl.static_range(R):
+            tl.store(Y + r * N + j, acc[r] * scales)
+
+    return project
+
+
 class _RowProjection:
     # Retain the M=1 FP8 reduction order while sharing NVFP4 MLP reads.
-    def __init__(self, method):
+    def __init__(self, method, share_weights):
         self.method = method
+        self.share_weights = share_weights
 
     def apply(self, layer, x, bias=None):
         import torch
 
+        if self.share_weights and bias is None and x.ndim == 2 and len(x) in (2, 3, 5):
+            w, s = layer.weight, layer.row_scale
+            n = len(w)
+            if (n in (4096, 10240, 12288) and w.shape == (n, 4096) and x.shape[1] == 4096
+                    and s.numel() == n and all(t.is_contiguous() for t in (x, w, s))):
+                bn, bk, warps = (8, 2048, 8) if n == 4096 else (16, 1024, 4)
+                y = x.new_empty((len(x), n))
+                _shared_rows()[(n // bn,)](x, w, s, y, n, len(x), bn, bk, num_warps=warps)
+                return y
         return torch.cat([self.method.apply(layer, row, bias) for row in x.split(1)])
 
 
@@ -225,7 +324,8 @@ class _ActionBlock:
         self.batch._init_num_token_non_padded(device=runner.device, is_draft_worker=False)
         self.live = runner._live_state()
         self.saves = [t.new_empty((width - 1, *t.shape)) for t in self.live] if self.verify else []
-        self.graph = torch.cuda.CUDAGraph()
+        self.graph = (torch.cuda.CUDAGraph(keep_graph=True) if self.verify and runner._can_capture
+                      else torch.cuda.CUDAGraph())
         self.backend.forward = self._attention
         try:
             self._capture()
@@ -284,7 +384,7 @@ class _ActionBlock:
         stream.wait_stream(torch.cuda.current_stream())
         try:
             for module, method in methods:
-                module.quant_method = _RowProjection(method)
+                module.quant_method = _RowProjection(method, self.runner._can_capture)
             with torch.cuda.stream(stream):
                 self._run()
                 with torch.cuda.graph(self.graph, stream=stream):
@@ -297,7 +397,384 @@ class _ActionBlock:
                 t.copy_(original)
 
 
+def _fuse_layer(layer):
+    from ora_ora.kernels import FusedNormQuantNVFP4SM120 as fused
+
+    norm, mlp = layer.post_attention_layernorm, layer.mlp
+    gate, down = mlp.gate_up_proj, mlp.down_proj
+    original = norm.forward
+
+    def normalize(x, residual=None, *args, **kwargs):
+        if residual is None or len(x) < 64 or args or kwargs.get("post_residual_addition") is not None:
+            return original(x, residual, *args, **kwargs)
+        q, scales, updated = fused.gemma(x, residual, norm.weight, gate.input_scale_inv, norm.variance_epsilon)
+        return (q, scales), updated
+
+    def project(x):
+        packed = fused.silu_awq(gate(x)[0], down.pre_quant_scale, down.input_scale_inv)
+        return down(packed)[0]
+
+    gate._accepts_prequantized_fp4 = down._accepts_prequantized_fp4 = True
+    norm.forward = normalize
+    mlp.forward = project
+
+
+def _install_fusions(model, resources):
+    from ora.inference.trtllm import fp8_weights
+
+    layers = model.model.layers
+    if not all(layer.mlp.gate_up_proj.pre_quant_scale.eq(1).all() for layer in layers):
+        return False
+    for layer in layers:
+        _fuse_layer(layer)
+    original = fp8_weights._launch_config
+    resources.callback(setattr, fp8_weights, "_launch_config", original)
+    fp8_weights._launch_config = lambda n, k: (8, 2048, 8) if n == k == 4096 else original(n, k)
+    return True
+
+
+# Each phase selects a child graph on the device. A partial match restores
+# checkpoint i-1 before the corrected token at i enters the causal decoder.
+_BRANCH_SOURCE = r"""
+#include <cuda_runtime.h>
+using I = long long;
+__global__ void decide(cudaGraphConditionalHandle h, I* count, const I* tokens,
+                       const I* draft, int phase) {
+    if (!phase) *count = 0;
+    cudaGraphSetConditional(h, phase ? unsigned(*count) : unsigned(*tokens == *draft));
+}
+#define CHECK(expr) do { auto rc = (expr); if (rc) return int(rc); } while (0)
+struct Graph {
+    cudaGraph_t g = nullptr;
+    ~Graph() { if (g) cudaGraphDestroy(g); }
+};
+static int append(cudaGraph_t g, cudaGraphNode_t &last, cudaGraph_t sub) {
+    cudaGraphNode_t next;
+    CHECK(cudaGraphAddChildGraphNode(&next, g, last ? &last : nullptr, last ? 1 : 0, sub));
+    last = next;
+    return 0;
+}
+extern "C" int build(cudaGraphExec_t* exec, cudaGraph_t* subs, I* count, I* tokens, I* draft) {
+    Graph root;
+    CHECK(cudaGraphCreate(&root.g, 0));
+    cudaGraphNode_t last = nullptr;
+    CHECK(append(root.g, last, subs[0]));
+    for (int phase = 0; phase < 2; ++phase) {
+        cudaGraphConditionalHandle h;
+        CHECK(cudaGraphConditionalHandleCreate(&h, root.g));
+        void* args[] = {&h, &count, &tokens, &draft, &phase};
+        cudaKernelNodeParams kernel = {};
+        kernel.func = (void*)decide;
+        kernel.kernelParams = args;
+        kernel.gridDim = kernel.blockDim = dim3(1);
+        cudaGraphNode_t gate;
+        CHECK(cudaGraphAddKernelNode(&gate, root.g, &last, 1, &kernel));
+        cudaGraphNodeParams p = {};
+        p.type = cudaGraphNodeTypeConditional;
+        p.conditional.handle = h;
+        p.conditional.type = phase ? cudaGraphCondTypeSwitch : cudaGraphCondTypeIf;
+        p.conditional.size = phase ? 6 : 1;
+        CHECK(cudaGraphAddNode(&last, root.g, &gate, nullptr, 1, &p));
+        for (int i = 0; i < p.conditional.size; ++i) {
+            cudaGraph_t body = p.conditional.phGraph_out[i];
+            cudaGraphNode_t tail = nullptr;
+            if (!phase) {
+                CHECK(append(body, tail, subs[1]));
+            } else {
+                if (i > 0 && i < 5) CHECK(append(body, tail, subs[1+i]));
+                for (int j = i; j < 4; ++j) CHECK(append(body, tail, subs[6+j]));
+            }
+        }
+    }
+    CHECK(append(root.g, last, subs[10]));
+    CHECK(cudaGraphInstantiate(exec, root.g, 0));
+    return 0;
+}
+extern "C" int run(cudaGraphExec_t exec, cudaStream_t stream) { return cudaGraphLaunch(exec, stream); }
+extern "C" int drop(cudaGraphExec_t exec) { return cudaGraphExecDestroy(exec); }
+"""
+
+
+@cache
+def _branch_library():
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cu = Path(tmp) / "action.cu"
+        so = cu.with_suffix(".so")
+        cu.write_text(_BRANCH_SOURCE)
+        nvcc = Path(os.environ["CUDA_HOME"]) / "bin/nvcc" if "CUDA_HOME" in os.environ else "nvcc"
+        subprocess.run([nvcc, "-arch=sm_120a", "-O3", "-lineinfo", "--shared", "-Xcompiler=-fPIC",
+                        cu, "-o", so], check=True)
+        lib = ct.CDLL(str(so))
+    ptr = ct.c_void_p
+    lib.build.argtypes = [ct.POINTER(ptr), ct.POINTER(ptr), ptr, ptr, ptr]
+    lib.run.argtypes = [ptr, ptr]
+    lib.drop.argtypes = [ptr]
+    return lib
+
+
+def _check_cuda(rc):
+    if rc:
+        raise RuntimeError(f"Conditional action graph failed with CUDA error {rc}")
+
+
+@cache
+def _resize_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def axis(X, Y, I, W, A: tl.constexpr, B: tl.constexpr, S: tl.constexpr,
+             T: tl.constexpr, P: tl.constexpr, N: tl.constexpr):
+        i = tl.program_id(0) * 256 + tl.arange(0, 256)
+        j = i // S % B
+        base = i // (S * B) * (S * A) + i % S
+        acc = tl.full((256,), 1 << (P - 1), tl.int32)
+        for t in tl.static_range(T):
+            q = tl.load(I + j * T + t).to(tl.int32)
+            w = tl.load(W + j * T + t)
+            acc += tl.load(X + base + q * S, i < N, 0).to(tl.int32) * w
+        tl.store(Y + i, tl.maximum(0, tl.minimum(255, acc >> P)), i < N)
+
+    return axis
+
+
+# Preserve the encoder's uint8 rounding boundary between horizontal and vertical taps.
+def _resize(x, height, width):
+    from ora.inference.streaming.image_resize import _taps
+
+    for axis, size in ((-2, width), (-3, height)):
+        old = x.shape[axis]
+        if old == size:
+            continue
+        idx, weights, shift = _taps(old, size, x.device)
+        shape = list(x.shape)
+        shape[axis] = size
+        y = x.new_empty(shape)
+        _resize_kernel()[((y.numel() + 255) // 256,)](
+            x, y, idx, weights, old, size, x.stride(axis), idx.shape[1], shift, y.numel())
+        x = y
+    return x
+
+
+class _Camera:
+    def __init__(self, encoder, obs, prepared, layout):
+        import torch
+
+        self.encoder = encoder
+        self.shape = obs.images[0].shape
+        self.host = torch.empty((3, *self.shape), dtype=torch.uint8, pin_memory=True)
+        self.images = self.host.numpy()
+        self.tokens = prepared.input_ids.pin_memory()
+        start = layout.prefix_input_ids.numel()
+        end = len(self.tokens) - layout.suffix_input_ids.numel()
+        self.state = self.tokens[start:end].numpy()
+        self.mean, self.std = [torch.tensor(v, device="cuda", dtype=torch.bfloat16)[:, None]
+                               for v in encoder._adapter._image_stats]
+        grid, self.patch, self.temporal, self.merge = encoder._cuda_image_shapes[self.shape]
+        _, self.height, self.width = map(int, grid[0])
+
+    def fill(self, obs):
+        if len(obs.images) != 3 or any(x.shape != self.shape or x.dtype != "uint8" for x in obs.images):
+            return False
+        text = self.encoder._state_text(obs)
+        state = self.encoder._adapter.processor.tokenizer.encode(text, add_special_tokens=False)
+        if len(state) != len(self.state):
+            return False
+        self.state[:] = state
+        for i, image in enumerate(obs.images):
+            self.images[i] = image
+        return True
+
+    def pixels(self):
+        h, w, p, t, m = self.height, self.width, self.patch, self.temporal, self.merge
+        x = _resize(self.host.cuda(non_blocking=True), h * p, w * p)
+        x = x.permute(0, 3, 1, 2).unsqueeze(1).expand(-1, t, -1, -1, -1)
+        x = x.reshape(3, t, 3, h // m, m, p, w // m, m, p).permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
+        x = x.reshape(-1, 3, t * p * p).bfloat16() / 255.0
+        return ((x - self.mean) / self.std).view(-1, 3 * t * p * p)
+
+
+def _vision_forward(model, grid):
+    import torch
+    from sglang.srt.models.qwen3_vl import prepare_vision_attention_metadata
+
+    interpolate = (model.fast_pos_embed_interpolate_vectorized if model._use_vectorized_pos_embed(len(grid))
+                   else model.fast_pos_embed_interpolate_from_list)
+    pos = interpolate(grid)
+    cos, sin = model.rot_pos_emb(grid)
+    lengths = [h * w for t, h, w in grid for _ in range(t)]
+    cu = torch.tensor([0, *lengths], device=model.device).cumsum(0, dtype=torch.int32)
+    meta = prepare_vision_attention_metadata(cu, device=model.device)
+
+    def forward(pixels):
+        x = model.patch_embed(pixels)
+        x += pos
+        return model._one_model_forward_tail(x.unsqueeze(1), cu, cos, sin, meta)
+
+    return forward
+
+
+def _record(fn):
+    import torch
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(stream):
+            fn()
+            with torch.cuda.graph(graph, stream=stream):
+                fn()
+    finally:
+        torch.cuda.current_stream().wait_stream(stream)
+    return graph
+
+
+class _FixedAction:
+    # SGLang owns the static batch. Keep every tensor referenced by raw child graphs alive.
+    def __init__(self, runner, camera, prepared, positions, position, batch):
+        torch = runner._torch
+        self.prefix = runner.resident_tokens, runner.next_position
+        self.camera = camera
+        self.batch = batch
+        self.prepared = prepared
+        self.positions = positions
+        self.stream = torch.cuda.current_stream()
+        self.lib = _branch_library()
+        self.handle = ct.c_void_p()
+        backend = runner.model_runner.attn_backend
+        wrappers = backend.full_attn_backend.forward_metadata.prefill_wrappers
+        self.plans = [vars(wrapper).copy() for wrapper in wrappers]
+        self.linear = backend.linear_attn_backend.prefill_graph_metadata
+        self.indptr = self.plans[0]["_paged_kv_indptr_buf"]
+        self.saved_ptr = self.indptr.clone()
+        base = runner.resident_tokens + len(camera.tokens)
+        if self.saved_ptr[1].item() != base:
+            raise RuntimeError("Unexpected prefill KV plan")
+        self.block = runner._block(base, position, 5)
+        self.draft = torch.zeros_like(runner.tokens)
+        self.host = torch.empty_like(runner.tokens, device="cpu", pin_memory=True)
+        self.count = torch.empty((), dtype=torch.long, pin_memory=True)
+        self.capture(runner)
+
+    def capture(self, runner):
+        import flashinfer
+        from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+
+        torch, tokens, block = runner._torch, runner.tokens, self.block
+        model = runner.model_runner.model
+        prefill = runner.model_runner.prefill_cuda_graph_runner
+        batch = self.batch
+        self.vision = _vision_forward(model.visual, self.prepared.image_grid_thw.tolist())
+        self.ids = self.camera.tokens.to(runner.device)
+        mask = self.camera.tokens == runner.policy.image_token_id
+        self.index = mask.nonzero().flatten().to(runner.device)
+        decoder = runner.fsq_decoder
+        self.offsets = torch.tensor(decoder._slot_offsets, device=runner.device) + decoder._base_len
+
+        def start():
+            self.indptr.copy_(self.saved_ptr)
+            block.ids.copy_(self.draft)
+            self.ids.copy_(self.camera.tokens, non_blocking=True)
+            images = self.vision(self.camera.pixels())
+            embeddings = model.model.embed_tokens(self.ids)
+            embeddings.index_copy_(0, self.index, images)
+            batch.input_embeds[:_LIVE_ROWS].copy_(embeddings)
+            with prefill.model_context(), prefill._prefill_forward_context(
+                    batch, num_tokens=_PREFILL_BUCKET, raw_num_tokens=_LIVE_ROWS):
+                hidden = model.model(batch.input_ids, batch.mrope_positions, batch, input_embeds=batch.input_embeds)
+            logits = model.logits_processor._compute_lm_head(hidden[_LIVE_ROWS-1:_LIVE_ROWS], model.lm_head)[0]
+            tokens[:1].copy_(_pick(logits, runner.allowed[0]))
+
+        def restore(i):
+            for live, checkpoints in zip(block.live, block.saves, strict=True):
+                live.copy_(checkpoints[i])
+
+        def decode(i, row):
+            with forward_context(ForwardContext(attn_backend=block.backend), forward_batch=row):
+                hidden = model.model(input_ids=row.input_ids, positions=row.mrope_positions, forward_batch=row)
+                logits = model.logits_processor._compute_lm_head(hidden, model.lm_head)[0]
+                tokens[i+1:i+2].copy_(_pick(logits, runner.allowed[i+1]))
+
+        def finish():
+            self.draft.copy_(tokens)
+            actions = decoder._forward_gpu((tokens - self.offsets).reshape(1, 5))
+            self.host.copy_(tokens, non_blocking=True)
+            self.count.copy_(block.accepted, non_blocking=True)
+            decoder._host_out.copy_(actions, non_blocking=True)
+
+        with ExitStack() as scope:
+            packed = flashinfer.__version__ == "0.7.2"
+            if packed:
+                self.packed = _PackedPrefill(torch, runner.device)
+            for module in model.model.modules():
+                method = getattr(module, "quant_method", None)
+                kind = type(method).__name__
+                if (packed and kind == "ModelOptFp4LinearMethod"
+                        and module.weight.shape in ((24576, 2048), (4096, 6144))
+                        and not getattr(module, "weights_padding_cols", 0)):
+                    projection = self.packed
+                elif kind == "TargetRowMethod" and runner.config.fp8_fp16acc_prefill:
+                    projection = _DualProjection()
+                elif (kind == "TargetRowMethod" and not runner.config.w8a8
+                      and module.weight.shape == (64, 4096)):
+                    projection = _NarrowPrefill()
+                else:
+                    continue
+                scope.callback(setattr, module, "quant_method", method)
+                module.quant_method = projection
+            self.graphs = [_record(start), block.graph]
+        self.graphs.extend(_record(partial(restore, i)) for i in range(4))
+        self.rows = []
+        for i in range(4):
+            row = copy(block.rows[i])
+            row.positions = block.batch.positions[i:i+1]
+            row.mrope_positions = row.positions.repeat(3, 1)
+            row.seq_lens = row.seq_lens.new_full((1,), block.key[0] + i + 1)
+            row.seq_lens_cpu = row.seq_lens_cpu.new_full((1,), block.key[0] + i + 1)
+            row.input_ids = tokens[i:i+1]
+            self.rows.append(row)
+            block.full.forward_metadata = block.metadata[i]
+            self.graphs.append(_record(partial(decode, i, row)))
+        self.graphs.append(_record(finish))
+        self.stream.synchronize()
+        graphs = (ct.c_void_p * 11)(*(g.raw_cuda_graph() for g in self.graphs))
+        _check_cuda(self.lib.build(ct.byref(self.handle), graphs, block.accepted.data_ptr(),
+                                   tokens.data_ptr(), self.draft.data_ptr()))
+
+    def run(self, runner, start):
+        if runner.verifier.previous is None:
+            self.draft.fill_(-1)
+        elif runner.verifier.previous is not self.draft:
+            self.draft.copy_(runner.verifier.previous)
+        _check_cuda(self.lib.run(self.handle, self.stream.cuda_stream))
+        self.stream.synchronize()
+        runner.verifier.previous = self.draft
+        count = int(self.count.item())
+        if not 0 <= count <= 5:
+            raise RuntimeError("Invalid conditional action prefix")
+        consumed = 5 if count == 5 else 4
+        base, position = self.block.key
+        runner.suffix.defer(base + consumed, position + consumed, include_last=consumed == 4)
+        runner.physical_tokens += len(self.camera.tokens) + consumed
+        runner.turn += 1
+        tokens = self.host.tolist()
+        actions = runner.fsq_decoder._host_out.numpy().copy()
+        return DirectStepResult(tokens, actions, (time.perf_counter() - start) * 1000,
+                                True, consumed - count, count)
+
+    def close(self):
+        if self.handle:
+            _check_cuda(self.lib.drop(self.handle))
+            self.handle = ct.c_void_p()
+
+
 class DirectActorRunner:
+    _fixed = None
+    _can_capture = False
+
     # Own one worker, a permanent request slot and one CUDA stream per Actor process.
     def __init__(self, config: DirectActorConfig):
         self.config = config
@@ -366,7 +843,7 @@ class DirectActorRunner:
         graphs = serve.graph_config(self.policy, shapes, 1, "breakable")
         if self.config.lazy_suffix or self.config.temporal_repeat:
             # The 917-token observation otherwise pads to 1152 rows.
-            graphs["prefill"]["bs"] = sorted(set(graphs["prefill"]["bs"]) | {928})
+            graphs["prefill"]["bs"] = sorted(set(graphs["prefill"]["bs"]) | {_PREFILL_BUCKET})
         settings.update(
             cuda_graph_config=graphs, chunked_prefill_size=16384, enable_deterministic_inference=False,
             skip_tokenizer_init=True, one_model_vision_tail_graph=True, mm_attention_backend="fa4",
@@ -421,6 +898,13 @@ class DirectActorRunner:
         self.model_runner.account_preloaded_weights(self.worker.preloaded_weights_bytes)
         self.worker.alloc_memory_pool()
         self.worker.init_attention_backends()
+        torch = self._torch
+        nvcc = Path(os.environ["CUDA_HOME"]) / "bin/nvcc" if "CUDA_HOME" in os.environ else "nvcc"
+        if (self.config.persistent_action_graph and self.config.lazy_suffix and self.config.temporal_repeat
+                and torch.cuda.get_device_capability() == (12, 0) and shutil.which(nvcc)
+                and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph")
+                and int(torch.version.cuda.split(".")[0]) >= 13):
+            self._can_capture = _install_fusions(self.model_runner.model, self._resources)
         self.worker.init_cuda_graphs()
         if getattr(self.model_runner.token_to_kv_pool, "post_capture_active", False):
             self.model_runner.post_capture_resize_kv_pool()
@@ -564,15 +1048,17 @@ class DirectActorRunner:
         )
         return self.model_runner.forward(batch)
 
-    def _prepare(self, jpegs, state, prompt):
+    def _observation(self, jpegs, state):
         from ora.inference.streaming.backend import StreamingObservation
 
         if isinstance(jpegs, StreamingObservation):
-            return self.policy.prepare_gpu(jpegs, prompt)
+            return jpegs
         images = tuple(self._jpeg.map(_decode_jpeg, jpegs))
-        obs = StreamingObservation(observation_seq=self.turn, capture_time_ns=time.time_ns(),
+        return StreamingObservation(observation_seq=self.turn, capture_time_ns=time.time_ns(),
                                    deadline_budget_ms=5000.0, images=images, state=state)
-        return self.policy.prepare_gpu(obs, prompt)
+
+    def _prepare(self, jpegs, state, prompt):
+        return self.policy.prepare_gpu(self._observation(jpegs, state), prompt)
 
     @_inference
     def prefill_opening(self, jpegs, state_np, prompt: str, authored_reasoning: str,
@@ -590,13 +1076,72 @@ class DirectActorRunner:
             ids = torch.cat((ids, torch.tensor(suffix, dtype=torch.long)))
             positions = torch.cat((positions, extra), dim=1)
         out = self._extend(prepared, ids, positions, reserve=0)
-        torch.cuda.synchronize(self.device)
         self.resident_tokens += ids.numel()
         self.physical_tokens += ids.numel()
         self.next_position = int(positions.max()) + 1
         self.turn += 1
+        if self._fixed is not None:
+            fixed = self._fixed
+            if fixed.prefix != (self.resident_tokens, self.next_position) or fixed.stream != torch.cuda.current_stream():
+                self._discard_fixed()
+            else:
+                self._prime_fixed(fixed.prepared, fixed.positions)
+        torch.cuda.synchronize(self.device)
         return {"resident_tokens": self.resident_tokens, "next_position": self.next_position, "token_ids": suffix,
                 "used_prefill_graph": bool(out.can_run_graph)}
+
+    def _discard_fixed(self):
+        if self._fixed is not None:
+            self._fixed.close()
+            self._fixed = None
+
+    def _prime_fixed(self, prepared, positions, camera=None, position=None):
+        # Refresh the shared prefill tables after an opening. Warmup may write
+        # the disposable action KV region, but must never advance live GDN.
+        live = [*self._live_state(), self.tokens]
+        saved = [t.clone() for t in live]
+        backend = self.model_runner.prefill_cuda_graph_runner.backend
+        replay = backend.replay
+        batches = []
+
+        def observe(key, batch, **kwargs):
+            batches.append(batch)
+            return replay(key, batch, **kwargs)
+
+        try:
+            backend.replay = observe
+            try:
+                self._extend(prepared, prepared.input_ids, positions, reserve=7)
+            finally:
+                backend.replay = replay
+            if len(batches) != 1 or len(batches[0].input_ids) != _PREFILL_BUCKET:
+                self._discard_fixed()
+            elif camera is not None:
+                self._fixed = _FixedAction(self, camera, prepared, positions, position, batches[0])
+        finally:
+            for t, old in zip(live, saved, strict=True):
+                t.copy_(old)
+
+    def _try_capture(self, obs, prepared, positions, position):
+        if (prepared.input_ids.numel() != _LIVE_ROWS or len(obs.images) != 3
+                or prepared.image_grid_thw is None or prepared.pixel_values is None):
+            return
+        encoder = self.policy.encoder
+        key = encoder._observation_layout_key(obs, None)
+        layout = encoder._observation_layouts.get(key)
+        if layout is None or obs.images[0].shape not in encoder._cuda_image_shapes:
+            return
+        camera = _Camera(encoder, obs, prepared, layout)
+        if (not camera.fill(obs) or not camera.tokens.equal(prepared.input_ids)
+                or not camera.pixels().equal(prepared.pixel_values)):
+            return
+        base = self.resident_tokens + _LIVE_ROWS
+        if base + 7 > self.config.max_context_tokens:
+            raise ValueError("Turn exceeds the static KV window")
+        self._block(base, position, 5)
+        self._block(base + 5, position + 5, 2)
+        self._block(base + 4, position + 4, 3)
+        self._prime_fixed(prepared, positions, camera, position)
 
     def _block(self, base, position, width):
         block = self._blocks.get(width)
@@ -659,10 +1204,26 @@ class DirectActorRunner:
         start = time.perf_counter()
         # Enqueue the old tail before JPEG work and before overwriting any action KV.
         self.flush_suffix()
-        prepared = self._prepare(jpegs, state_np, prompt)
+        obs = None
+        if (self._can_capture and prompt is None and route_stats is None and self.resident_tokens
+                and self.fsq_decoder._gpu_denorm_scale is not None):
+            obs = self._observation(jpegs, state_np)
+            if obs.proprioception_enabled:
+                fixed = self._fixed
+                if (fixed is not None and fixed.prefix == (self.resident_tokens, self.next_position)
+                        and fixed.stream == self._torch.cuda.current_stream() and fixed.camera.fill(obs)):
+                    return fixed.run(self, start)
+            else:
+                jpegs, obs = obs, None
+        self._discard_fixed()
+        prepared = self._prepare(obs if obs is not None else jpegs, state_np, prompt)
         ids = prepared.input_ids
         positions = prepared.position_ids.reshape(3, -1) + self.next_position
         position = int(positions.max()) + 1
+        if obs is not None:
+            self._try_capture(obs, prepared, positions, position)
+            if self._fixed is not None:
+                return self._fixed.run(self, start)
         out = self._extend(prepared, ids, positions, reserve=len(self.allowed) + 2)
         logits = out.logits_output.next_token_logits[0]
         if route_stats is not None:
@@ -698,6 +1259,7 @@ class DirectActorRunner:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self._discard_fixed()
             self._blocks.clear()
             self.verifier.reset()
             self.suffix.reset()
