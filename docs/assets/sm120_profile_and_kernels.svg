@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 370" width="1120" height="370" role="img" aria-labelledby="title desc">
+  <title id="title">Actor and Thinker latency</title>
+  <desc id="desc">RTX 5090  ·  CUDA 13.0  ·  Lower is faster. Each row shows baseline followed by optimized.</desc>
+  <rect width="1120" height="370" rx="18" fill="#0B1120"/>
+  <g font-family="system-ui, sans-serif" fill="#F8FAFC">
+    <text x="32" y="42" font-size="24" font-weight="700">Actor and Thinker latency</text>
+    <text x="32" y="69" font-size="16" fill="#BCCCE1">RTX 5090  ·  CUDA 13.0  ·  Lower is faster</text>
+    <rect x="788" y="37" width="15" height="15" rx="3" fill="#83A6DE"/>
+    <text x="813" y="51" font-size="17">Baseline</text>
+    <rect x="938" y="37" width="15" height="15" rx="3" fill="#34DDB5"/>
+    <text x="963" y="51" font-size="17">Optimized</text>
+    <g transform="translate(0 92)">
+      <path d="M32 0H1088" stroke="#26364D"/>
+      <text x="32" y="39" font-size="17" font-weight="600">Actor · FP8 · P95</text>
+      <rect x="283" y="13" width="603" height="15" rx="4" fill="#83A6DE"/>
+      <text x="898" y="26" font-size="16" fill="#C8DCFA">209.66 ms</text>
+      <rect x="283" y="36" width="377" height="15" rx="4" fill="#34DDB5"/>
+      <text x="672" y="49" font-size="16" fill="#89F7DE">131.07 ms</text>
+    </g>
+    <g transform="translate(0 158)">
+      <path d="M32 0H1088" stroke="#26364D"/>
+      <text x="32" y="39" font-size="17" font-weight="600">Actor · NVFP4 · P95</text>
+      <rect x="283" y="13" width="406" height="15" rx="4" fill="#83A6DE"/>
+      <text x="701" y="26" font-size="16" fill="#C8DCFA">141.24 ms</text>
+      <rect x="283" y="36" width="343" height="15" rx="4" fill="#34DDB5"/>
+      <text x="638" y="49" font-size="16" fill="#89F7DE">119.45 ms</text>
+    </g>
+    <g transform="translate(0 224)">
+      <path d="M32 0H1088" stroke="#26364D"/>
+      <text x="32" y="39" font-size="17" font-weight="600">Thinker · FP8 · P50</text>
+      <rect x="283" y="13" width="572" height="15" rx="4" fill="#83A6DE"/>
+      <text x="867" y="26" font-size="16" fill="#C8DCFA">198.9 ms</text>
+      <rect x="283" y="36" width="522" height="15" rx="4" fill="#34DDB5"/>
+      <text x="817" y="49" font-size="16" fill="#89F7DE">181.7 ms</text>
+    </g>
+    <g transform="translate(0 290)">
+      <path d="M32 0H1088" stroke="#26364D"/>
+      <text x="32" y="39" font-size="17" font-weight="600">Thinker · NVFP4 · P50</text>
+      <rect x="283" y="13" width="440" height="15" rx="4" fill="#83A6DE"/>
+      <text x="735" y="26" font-size="16" fill="#C8DCFA">153.2 ms</text>
+      <rect x="283" y="36" width="361" height="15" rx="4" fill="#34DDB5"/>
+      <text x="656" y="49" font-size="16" fill="#89F7DE">125.6 ms</text>
+    </g>
+  </g>
+</svg>

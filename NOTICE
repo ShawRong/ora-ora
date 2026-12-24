@@ -1,0 +1,12 @@
+ORA-ORA
+Copyright 2026 Shuo Rong
+
+This product is an independent community project licensed under the Apache
+License, Version 2.0. It is not affiliated with, endorsed by, or sponsored by
+Amazon Frontier AI & Robotics (Amazon FAR), the SGLang project, or NVIDIA.
+
+ORA-ORA interoperates with externally installed upstream software and public
+model checkpoints, including:
+  - Amazon-FAR/Ora (Apache-2.0): https://github.com/amazon-far/Ora
+  - SGLang (Apache-2.0): https://github.com/sgl-project/sglang
+  - FlashInfer (Apache-2.0): https://github.com/flashinfer-ai/flashinfer

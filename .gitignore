@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Secrets & local environment overrides
+.env
+.env.*
+
+# Models, results, and logs
+models/
+results/
+*.pt
+*.log
+*.prof
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

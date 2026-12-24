@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111C33"/>
+    </linearGradient>
+    <linearGradient id="actorHeader" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="thinkerHeader" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="bridgeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="50%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <filter id="glowCyan" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+    </marker>
+    <marker id="arrowSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="620" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="618" rx="17" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <g stroke="#1E293B" stroke-width="0.6" opacity="0.45">
+    <line x1="0" y1="80" x2="1200" y2="80"/>
+    <line x1="0" y1="548" x2="1200" y2="548"/>
+  </g>
+
+  <text x="36" y="42" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="22" font-weight="700" letter-spacing="-0.3">
+    ORA-ORA — 1+1 Thinker–Actor Architecture
+  </text>
+  <text x="36" y="65" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5">
+    The Actor shares its current recurrent state with the Thinker and receives an updated plan.
+  </text>
+  <rect x="936" y="24" width="228" height="32" rx="16" fill="#0F2937" stroke="#14B8A6" stroke-width="1.2"/>
+  <text x="1050" y="45" fill="#5EEAD4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" text-anchor="middle">
+    v0.1.0 · 2× RTX 5090
+  </text>
+
+  <rect x="34" y="114" width="262" height="398" rx="14" fill="#131E33" stroke="#334155" stroke-width="1.5"/>
+  <rect x="34" y="114" width="262" height="44" rx="14" fill="#1E293B"/>
+  <rect x="34" y="144" width="262" height="14" fill="#1E293B"/>
+  <text x="54" y="142" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="700">
+    Robot Coordinator
+  </text>
+
+  <rect x="52" y="176" width="226" height="82" rx="10" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+  <text x="66" y="198" fill="#38BDF8" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700">MULTIMODAL INPUTS</text>
+  <text x="66" y="220" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">• 3× RGB Camera Frames (JPEG)</text>
+  <text x="66" y="241" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">• 20-D Proprioception + Task Prompt</text>
+
+  <rect x="52" y="274" width="226" height="122" rx="10" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+  <text x="66" y="296" fill="#F59E0B" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700">ASYNC SCHEDULER</text>
+  <text x="66" y="319" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">• Opening Sync-0 (t = 0)</text>
+  <text x="66" y="340" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">• BoundedWaitCoordinator (W_wait)</text>
+  <text x="66" y="361" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">• StalenessPhaseGate (lag / Δq)</text>
+  <text x="66" y="382" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">  Resume on timeout</text>
+
+  <rect x="52" y="412" width="226" height="82" rx="10" fill="#062B24" stroke="#10B981" stroke-width="1.2"/>
+  <text x="66" y="434" fill="#34D399" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700">HIGH-FREQ ACTION STREAM</text>
+  <text x="66" y="456" fill="#ECFDF5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">• 5-Token FSQ Action Chunks</text>
+  <text x="66" y="477" fill="#A7F3D0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12">• Decoupled from Thinker pauses</text>
+
+  <rect x="412" y="102" width="754" height="178" rx="14" fill="#131E33" stroke="#10B981" stroke-width="1.8"/>
+  <rect x="412" y="102" width="754" height="40" rx="14" fill="url(#actorHeader)"/>
+  <rect x="412" y="128" width="754" height="14" fill="url(#actorHeader)"/>
+  <text x="432" y="128" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="700">
+    Fast-Actor (GPU 0 · FP8 or NVFP4)
+  </text>
+  <text x="1146" y="127" fill="#ECFDF5" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" text-anchor="end">
+    Owns the live GDN state
+  </text>
+
+  <rect x="430" y="156" width="166" height="106" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="442" y="177" fill="#34D399" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">1. VISION ENCODER</text>
+  <text x="442" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">27L BF16 ViT</text>
+  <text x="442" y="218" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">FA4 CUDA Graph</text>
+  <text x="442" y="236" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">Camera frames</text>
+  <text x="442" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">Visual tokens</text>
+
+  <rect x="614" y="156" width="186" height="106" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="626" y="177" fill="#34D399" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">2. HYBRID BACKBONE</text>
+  <text x="626" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">24L GDN + 8L Attn</text>
+  <text x="626" y="218" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Static SM120 dispatch</text>
+  <text x="626" y="236" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">Split-K W8A16</text>
+  <text x="626" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">NVFP4 cute-dsl</text>
+
+  <rect x="818" y="156" width="166" height="106" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="830" y="177" fill="#34D399" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">3. ACTION DECODE</text>
+  <text x="830" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">4,102-Row Subvocab</text>
+  <text x="830" y="218" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Skips 252k lm_head</text>
+  <text x="830" y="236" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">5 FSQ tokens</text>
+  <text x="830" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">GPU decoding</text>
+
+  <rect x="1002" y="156" width="148" height="106" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="1014" y="177" fill="#34D399" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">4. KV &amp; GATE</text>
+  <text x="1014" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">KV Eviction</text>
+  <text x="1014" y="218" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Action KV cache</text>
+  <text x="1014" y="236" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Pre-mask p_think</text>
+  <text x="1014" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">Commit-safe export</text>
+
+  <line x1="596" y1="209" x2="611" y2="209" stroke="#10B981" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+  <line x1="800" y1="209" x2="815" y2="209" stroke="#10B981" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+  <line x1="984" y1="209" x2="999" y2="209" stroke="#10B981" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+
+  <rect x="412" y="302" width="700" height="62" rx="12" fill="#0A2536" stroke="url(#bridgeGrad)" stroke-width="2.2" filter="url(#glowCyan)"/>
+  <text x="432" y="327" fill="#5EEAD4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700">
+    GDN STATE RING · 51.51 MB PER SNAPSHOT
+  </text>
+  <text x="432" y="348" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.4">
+    BF16 convolution + FP32 temporal state · Pipelined transfer through pinned shared memory
+  </text>
+
+  <line x1="650" y1="280" x2="650" y2="299" stroke="#14B8A6" stroke-width="2.6" marker-end="url(#arrowEmerald)"/>
+  <line x1="650" y1="364" x2="650" y2="383" stroke="#14B8A6" stroke-width="2.6" marker-end="url(#arrowSky)"/>
+
+  <line x1="1136" y1="386" x2="1136" y2="284" stroke="#F59E0B" stroke-width="2.4" stroke-dasharray="6,4" marker-end="url(#arrowAmber)"/>
+
+  <rect x="412" y="386" width="754" height="142" rx="14" fill="#131E33" stroke="#38BDF8" stroke-width="1.8"/>
+  <rect x="412" y="386" width="754" height="40" rx="14" fill="url(#thinkerHeader)"/>
+  <rect x="412" y="412" width="754" height="14" fill="url(#thinkerHeader)"/>
+  <text x="432" y="412" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="700">
+    Slow-Thinker (GPU 1 · FP8 or NVFP4 + DFlash2)
+  </text>
+  <text x="1146" y="411" fill="#E0F2FE" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" text-anchor="end">
+    Asymmetric Precision Supported
+  </text>
+
+  <rect x="430" y="440" width="222" height="74" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="444" y="461" fill="#38BDF8" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">GDN SLOT IMPORT</text>
+  <text x="444" y="482" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Sequence and checksum checks</text>
+  <text x="444" y="501" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Copy into the live GDN slot</text>
+
+  <rect x="670" y="440" width="236" height="74" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="684" y="461" fill="#38BDF8" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">PERSISTENT KV + DFLASH2</text>
+  <text x="684" y="482" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">24k+ Long-Horizon Context</text>
+  <text x="684" y="501" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Speculative text decoding</text>
+
+  <rect x="924" y="440" width="226" height="74" rx="10" fill="#0F172A" stroke="#78350F" stroke-width="1.2"/>
+  <text x="938" y="461" fill="#FBBF24" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">DOWNWARD PLAN BRIDGE</text>
+  <text x="938" y="482" fill="#FEF3C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">hybrid_open_fresh</text>
+  <text x="938" y="501" fill="#FDE68A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">t=0: fresh_obs · t&gt;0: text_only</text>
+
+  <line x1="652" y1="477" x2="667" y2="477" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowSky)"/>
+  <line x1="906" y1="477" x2="921" y2="477" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowSky)"/>
+
+  <path d="M 296 205 L 408 205" fill="none" stroke="#10B981" stroke-width="2.4" marker-end="url(#arrowEmerald)"/>
+  <text x="352" y="195" fill="#A7F3D0" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" text-anchor="middle">Obs + Prefill</text>
+
+  <path d="M 412 246 L 348 246 L 348 450 L 300 450" fill="none" stroke="#34D399" stroke-width="2.2" stroke-dasharray="5,3" marker-end="url(#arrowEmerald)"/>
+  <rect x="336" y="274" width="24" height="148" rx="6" fill="#0B1120"/>
+  <text x="352" y="348" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" text-anchor="middle" transform="rotate(-90 352 348)">FSQ Actions + p_think</text>
+
+  <path d="M 296 346 L 320 346 L 320 468 L 408 468" fill="none" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowSky)"/>
+  <text x="364" y="488" fill="#7DD3FC" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" text-anchor="middle">Async Trigger</text>
+
+  <text x="36" y="582" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">
+    <tspan fill="#34D399" font-weight="700">✓ Zero-Autotune Static Dispatch</tspan>
+    <tspan>   ·   </tspan>
+    <tspan fill="#38BDF8" font-weight="700">✓ Asymmetric Precision (Actor NVFP4 + Thinker FP8)</tspan>
+    <tspan>   ·   </tspan>
+    <tspan fill="#FBBF24" font-weight="700">✓ Multi-Layer CUDA Graph Verified</tspan>
+  </text>
+  <text x="1164" y="582" fill="#64748B" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" text-anchor="end">
+    github.com/ShawRong/ora-ora
+  </text>
+</svg>

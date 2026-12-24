@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use ORA-ORA in your research or robotics engineering, please cite it as below."
+title: "Ora-Ora: Disaggregated Thinker-Actor Serving for Reasoning-Action Models"
+type: software
+authors:
+  - family-names: "Rong"
+    given-names: "Shuo"
+version: "0.1.0"
+date-released: "2026-12-25"
+license: "Apache-2.0"
+repository-code: "https://github.com/ShawRong/ora-ora"
+url: "https://github.com/ShawRong/ora-ora"
+keywords:
+  - "vla"
+  - "robotics"
+  - "gated-delta-net"
+  - "disaggregated-serving"
+  - "nvfp4"
+  - "rtx-5090"

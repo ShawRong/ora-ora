@@ -1,0 +1,316 @@
+{
+  "schema": "ora_sm120_static_dispatch_v1",
+  "target_gpu": {
+    "name": "NVIDIA GeForce RTX 5090",
+    "sm_arch": "sm_120a",
+    "compute_capability": [
+      12,
+      0
+    ],
+    "min_flashinfer_version": "0.7.8"
+  },
+  "env_gate": "ORA_OPT_KERNELS",
+  "default_backend": "cutlass",
+  "default_fp8_backend": "sgl_fp8_scaled_mm",
+  "require_cuda_graph_capture": true,
+  "require_prewarm_before_capture": true,
+  "silu_fp4_quant_fusion_policy": {
+    "nvfp4_awq": "disabled",
+    "required_env": "SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1",
+    "reason": "The fused SiLU path skips the AWQ pre_quant_scale required by NVFP4 checkpoints."
+  },
+  "rules": [
+    {
+      "rule_id": "nvfp4_mlp_decode_M1_gate_up",
+      "kernel_id": "nvfp4_mlp_gemm_silu_quant",
+      "quant_mode": "w4a4",
+      "m_exact": 1,
+      "n": 24576,
+      "k": 4096,
+      "graph_only": true,
+      "backend": "cute-dsl",
+      "measurements": {
+        "isolated_speedup_x": 0.5893,
+        "graph_speedup_x": 3.6553,
+        "full_model_saved_ms": 2.466,
+        "parity_cos": 0.99999991,
+        "parity_max_abs": 0.0,
+        "parity_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "nvfp4_mlp_decode_M1_down",
+      "kernel_id": "nvfp4_mlp_gemm_silu_quant",
+      "quant_mode": "w4a4",
+      "m_exact": 1,
+      "n": 4096,
+      "k": 12288,
+      "graph_only": true,
+      "backend": "cute-dsl",
+      "measurements": {
+        "isolated_speedup_x": 0.5893,
+        "graph_speedup_x": 3.6553,
+        "full_model_saved_ms": 2.466,
+        "parity_cos": 0.99999991,
+        "parity_max_abs": 0.0,
+        "parity_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "nvfp4_mlp_action_M5_gate_up",
+      "kernel_id": "nvfp4_mlp_gemm_silu_quant",
+      "quant_mode": "w4a4",
+      "m_exact": 5,
+      "n": 24576,
+      "k": 4096,
+      "graph_only": true,
+      "backend": "cute-dsl",
+      "measurements": {
+        "isolated_speedup_x": 0.6139,
+        "graph_speedup_x": 3.3637,
+        "full_model_saved_ms": 2.315,
+        "parity_cos": 1.0,
+        "parity_max_abs": 0.0,
+        "parity_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "nvfp4_mlp_action_M5_down",
+      "kernel_id": "nvfp4_mlp_gemm_silu_quant",
+      "quant_mode": "w4a4",
+      "m_exact": 5,
+      "n": 4096,
+      "k": 12288,
+      "graph_only": true,
+      "backend": "cute-dsl",
+      "measurements": {
+        "isolated_speedup_x": 0.6139,
+        "graph_speedup_x": 3.3637,
+        "full_model_saved_ms": 2.315,
+        "parity_cos": 1.0,
+        "parity_max_abs": 0.0,
+        "parity_rel_l2": 0.0
+      }
+    }
+  ],
+  "fp8_rules": [
+    {
+      "rule_id": "fp8_in_proj_ba_M1",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 1,
+      "n": 64,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "splitk_w8a16_sm120",
+      "measurements": {
+        "base_us": 49.9,
+        "ora_us": 3.3,
+        "optimized_us": 2.3,
+        "graph_speedup_vs_baseline_x": 24.17,
+        "graph_speedup_vs_ora_x": 1.44,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_out_o_proj_M1",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 1,
+      "n": 4096,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "ora_row_gemm_w8a16",
+      "measurements": {
+        "base_us": 50.0,
+        "optimized_us": 5.9,
+        "graph_speedup_x": 8.41,
+        "full_model_saved_ms": 1.409,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_mlp_down_M1",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 1,
+      "n": 4096,
+      "k": 12288,
+      "graph_only": false,
+      "backend": "splitk_w8a16_sm120",
+      "measurements": {
+        "base_us": 142.3,
+        "ora_us": 13.5,
+        "optimized_us": 12.2,
+        "graph_speedup_vs_baseline_x": 11.65,
+        "graph_speedup_vs_ora_x": 1.1,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_in_proj_qkvz_M1",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 1,
+      "n": 12288,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "splitk_w8a16_sm120",
+      "measurements": {
+        "base_us": 57.5,
+        "ora_us": 10.7,
+        "optimized_us": 10.4,
+        "graph_speedup_vs_baseline_x": 5.19,
+        "graph_speedup_vs_ora_x": 1.02,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_mlp_gate_up_M1",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 1,
+      "n": 24576,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "ora_row_gemm_w8a16",
+      "measurements": {
+        "base_us": 140.2,
+        "optimized_us": 18.6,
+        "graph_speedup_x": 7.53,
+        "full_model_saved_ms": 3.89,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_in_proj_ba_M5",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 5,
+      "n": 64,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "splitk_w8a16_sm120",
+      "measurements": {
+        "base_us": 50.0,
+        "ora_us": 56.1,
+        "optimized_us": 2.6,
+        "graph_speedup_vs_baseline_x": 19.45,
+        "graph_speedup_vs_ora_x": 21.76,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_out_o_proj_M5",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 5,
+      "n": 4096,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "ora_row_gemm_w8a16",
+      "measurements": {
+        "base_us": 50.1,
+        "optimized_us": 8.8,
+        "graph_speedup_x": 5.71,
+        "full_model_saved_ms": 1.323,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0001
+      }
+    },
+    {
+      "rule_id": "fp8_mlp_down_M5",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 5,
+      "n": 4096,
+      "k": 12288,
+      "graph_only": false,
+      "backend": "splitk_w8a16_sm120",
+      "measurements": {
+        "base_us": 142.4,
+        "ora_us": 18.8,
+        "optimized_us": 18.7,
+        "graph_speedup_vs_baseline_x": 7.61,
+        "graph_speedup_vs_ora_x": 1.01,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_in_proj_qkvz_M5",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 5,
+      "n": 12288,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "ora_row_gemm_w8a16",
+      "measurements": {
+        "base_us": 58.6,
+        "optimized_us": 18.6,
+        "graph_speedup_x": 3.15,
+        "full_model_saved_ms": 0.96,
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_mlp_gate_up_M5",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 5,
+      "n": 24576,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "sglang_triton_scaled_mm",
+      "measurements": {
+        "base_us": 141.2,
+        "optimized_us": 54.9,
+        "graph_speedup_x": 2.57,
+        "full_model_saved_ms": 2.764,
+        "parity_vs_fp32_cos": 0.999648,
+        "parity_vs_fp32_rel_l2": 0.0266
+      }
+    },
+    {
+      "rule_id": "fp8_in_proj_ba_M1133",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 1133,
+      "n": 64,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "torch_scaled_mm",
+      "measurements": {
+        "base_us": 52.6,
+        "optimized_us": 30.7,
+        "graph_speedup_x": 1.71,
+        "full_model_saved_ms": 0.526,
+        "parity_vs_fp32_cos": 0.999647,
+        "parity_vs_fp32_rel_l2": 0.0266
+      }
+    },
+    {
+      "rule_id": "fp8_attn_qkv_M1",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 1,
+      "n": 10240,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "splitk_w8a16_sm120",
+      "measurements": {
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    },
+    {
+      "rule_id": "fp8_attn_qkv_M5",
+      "kernel_id": "fp8_linear_gemm",
+      "m_exact": 5,
+      "n": 10240,
+      "k": 4096,
+      "graph_only": false,
+      "backend": "ora_row_gemm_w8a16",
+      "measurements": {
+        "parity_vs_fp32_cos": 1.0,
+        "parity_vs_fp32_rel_l2": 0.0
+      }
+    }
+  ]
+}

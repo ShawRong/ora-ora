@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ora-ora"
+version = "0.1.0"
+description = "Disaggregated Thinker-Actor serving with O(1) GDN state transfer for Amazon-FAR Ora VLA models on RTX 5090 (sm_120a)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+authors = [
+    { name = "Shuo Rong" },
+]
+keywords = [
+    "vla",
+    "robotics",
+    "sglang",
+    "gated-delta-net",
+    "nvfp4",
+    "rtx-5090",
+    "sm120",
+    "speculative-decoding",
+    "disaggregated-serving",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+serve = [
+    "huggingface_hub>=0.24",
+    "pyyaml>=6.0",
+    "msgpack>=1.0.8",
+    "numpy>=1.26",
+    "websockets>=12.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pyyaml>=6.0",
+    "msgpack>=1.0.8",
+    "numpy>=1.26",
+]
+
+[project.scripts]
+ora-ora = "ora_ora.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ShawRong/ora-ora"
+Documentation = "https://github.com/ShawRong/ora-ora/tree/main/docs"
+Issues = "https://github.com/ShawRong/ora-ora/issues"
+
+[tool.setuptools.packages.find]
+include = ["ora_ora*"]
+
+[tool.setuptools.package-data]
+"ora_ora.serving" = ["dispatch_sm120.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

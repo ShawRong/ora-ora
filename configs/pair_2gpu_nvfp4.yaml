@@ -1,0 +1,61 @@
+# NVFP4 Actor on GPU 0 and NVFP4 Thinker with DFlash2 on GPU 1.
+name: pair_2gpu_nvfp4
+profile: P2_pair_2gpu
+target_arch: sm_120a
+
+actor:
+  gpu_id: 0
+  host: 127.0.0.1
+  port: 18060
+  precision: nvfp4
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  quantization: modelopt_fp4
+  fp4_gemm_backend: flashinfer_cutlass
+  external_model_package: ora_sglang_mixed
+  action_only: true
+  evict_action_kv: true
+  vision_attention: fa4
+  vision_graph: true
+  gdn_prefill_graph: false
+  opt_kernels: true
+  fsq_decode_gpu: true
+  # Enabling the optional Actor drafter requires --profile oh-my-gah.
+  mtp_drafter:
+    enabled: false
+    checkpoint: ${ORA_MTP_DRAFTER_CKPT:-}
+    short_block_size: 6
+
+thinker:
+  enabled: true
+  gpu_id: 1
+  host: 127.0.0.1
+  port: 18061
+  precision: nvfp4
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  dflash2_checkpoint: ${ORA_MODEL_DIR:-./models}/dflash2-nvfp4
+  quantization: modelopt_fp4
+  fp4_gemm_backend: flashinfer_cutlass
+  external_model_package: ora_sglang_mixed
+  think_only: true
+  max_context_tokens: 24576
+  vision_attention: fa4
+  vision_graph: true
+  opt_kernels: true
+
+gdn_bridge:
+  transport: pinned_shm
+  ring_slots: 4
+  gdn_mode: correct
+  export_mode: on_demand
+  verify_checksum: true
+
+coordinator:
+  sync_opening_think: true
+  w_wait_ms: 500.0
+  bridge_policy: hybrid_open_fresh
+  phase_gate:
+    enabled: true
+    max_stale_chunks: 8
+    joint_delta_thresh: 0.85
+    motion_defer_thresh: 0.35
+    max_phase_defers: 3
