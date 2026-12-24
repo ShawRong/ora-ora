@@ -1,0 +1,34 @@
+# Single-session DirectActor preview. Use --actor-runner sglang for DFlash verification.
+name: single_gpu_actor_oh_my_gah_nvfp4
+profile: P1_actor_1gpu
+target_arch: sm_120a
+
+actor:
+  runner_mode: direct_actor
+  gpu_id: 0
+  port: 18060
+  max_clients: 1
+  max_context_tokens: 8192
+  mem_fraction_static: 0.72
+  precision: nvfp4
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  fsq_decode_gpu: true
+  vit_fp8: true
+  fused_norm_nvfp4: true
+  fp8_dual_pass: true
+  mtp_drafter:
+    enabled: true
+    checkpoint: temporal_repeat
+    short_block_size: 6
+
+thinker:
+  enabled: false
+
+gdn_bridge:
+  gdn_mode: "off"
+
+coordinator:
+  sync_opening_think: false
+  w_wait_ms: 0.0
+  phase_gate:
+    enabled: false

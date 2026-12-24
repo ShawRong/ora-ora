@@ -45,6 +45,10 @@ def _env_flag(name: str, default: str = "0") -> bool:
     return str(os.environ.get(name, default)).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _preview_checksum() -> bool:
+    return os.environ.get("ORA_PROFILE") == "oh-my-gah" and _env_flag("ORA_GDN_VERIFY_CHECKSUM")
+
+
 def get_gdn_v2_shm_dir(shm_dir: str | Path | None = None) -> Path:
     d = Path(shm_dir if shm_dir is not None else os.environ.get("ORA_GDN_V2_SHM_DIR", DEFAULT_GDN_V2_SHM_DIR))
     d.mkdir(parents=True, exist_ok=True)
@@ -261,6 +265,7 @@ def export_gdn_from_slot(
                 pipelined=pipelined,
                 nonblocking=nonblocking,
                 compute_norms=debug_norms,
+                verify_checksum=_preview_checksum(),
             )
 
         live_conv = [c[:, idx].detach().cpu().contiguous() for c in mp.mamba_cache.conv]
@@ -397,6 +402,7 @@ def import_gdn_into_slot(
                 wait_timeout_ms=wait_ms,
                 sync_host=True,
                 auto_free=True,
+                verify_checksum=_preview_checksum(),
             )
             if not res["ok"]:
                 return _emit(
@@ -426,6 +432,7 @@ def import_gdn_into_slot(
                     "pin_mode": res["pin_mode"],
                     "slot_id": res["slot_id"],
                     "trigger_to_consumable_ms": res["trigger_to_consumable_ms"],
+                    **({"checksum_verified": True} if _preview_checksum() else {}),
                 },
             )
         except Exception as exc:
@@ -732,6 +739,12 @@ def _patch_action_head_module(module: Any) -> None:
 
     import torch
 
+    capture = None
+    if os.environ.get("ORA_MTP_DRAFTER_CKPT"):
+        from ora_ora.serving import mtp_action_drafter as mtp
+
+        if not mtp.is_temporal_repeat():
+            capture = mtp.capture_prefill_hidden
     orig_install = module.install
     fast_buf: dict[tuple[Any, ...], Any] = {}
     sub_cache: dict[tuple[Any, ...], Any] = {}
@@ -772,6 +785,8 @@ def _patch_action_head_module(module: Any) -> None:
 
         def _compute_lm_head_fast(self: Any, hidden_states: Any, lm_head: Any, embedding_bias: Any = None, *, out: Any = None) -> Any:
             sel = module._active[0]
+            if sel is None and capture is not None:
+                capture(hidden_states)
             if sel is None and _env_flag("ORA_ACTION_HEAD_ALL_STEPS") and os.environ.get("OMNI_ACTION_VOCAB"):
                 sel = _all_steps_ids(hidden_states.device)
             w = getattr(lm_head, "weight", None)
@@ -873,6 +888,10 @@ def _patch_dflash_serving_patches_module(module: Any) -> None:
             f = torch.where(slot == t[:, 1:2] + off, t[:, col : col + 1], f)
         return f.pin_memory()
 
+    if os.environ.get("ORA_MTP_DRAFTER_CKPT"):
+        from ora_ora.serving.mtp_action_drafter import install_draft
+
+        install_draft(module)
     module._forced_suffix = _safe_forced_suffix
     module._ora_ora_suffix_fix_patched = True
 
@@ -887,6 +906,9 @@ def _patch_ora_sglang_mixed_models(module: Any) -> None:
     if cls is None:
         return
 
+    dual_pass = None
+    if _env_flag("ORA_FP8_DUAL_PASS"):
+        from ora_ora.kernels.fp8_fp16acc_sm120 import try_fp8_linear as dual_pass
     orig_apply = cls.apply
     cache: dict[str, Any] = {"init": False, "disp": None, "splitk": None, "quant": None, "fp8_mm": None}
 
@@ -938,6 +960,10 @@ def _patch_ora_sglang_mixed_models(module: Any) -> None:
                         qx, layer.weight.t(), xs, layer.row_scale.view(-1), out_dtype=torch.bfloat16
                     )
                     return out.reshape(*x.shape[:-1], n)
+            if dual_pass is not None and m < 64:
+                out = dual_pass(x, layer.weight, layer.row_scale)
+                if out is not None:
+                    return out
             # Decode narrow N<=128 -> Split-K W8A16 SM120
             if m <= 16 and n <= 128 and opt["disp"] is not None and opt["splitk"] is not None:
                 backend, rule = opt["disp"].select_fp8_backend(
@@ -962,6 +988,14 @@ def _install_opt_kernel_hooks() -> None:
         register_post_import_patch("sglang.srt.model_executor.one_model_vision_tail", _install_vision_fa4)
 
     if _env_flag("ORA_OPT_KERNELS"):
+        if _env_flag("ORA_VIT_FP8"):
+            from ora_ora.serving.preview_hooks import install_vision
+
+            register_post_import_patch("sglang.srt.models.qwen3_vl", install_vision)
+        if _env_flag("ORA_FUSED_NORM_NVFP4"):
+            from ora_ora.serving.preview_hooks import install_norm
+
+            register_post_import_patch("sglang.srt.layers.layernorm", install_norm)
         state: dict[str, Any] = {"disp": None, "fp8_hooked": False, "fp4_hooked": False}
 
         def _get_disp() -> Any:
@@ -1129,6 +1163,10 @@ def create_fsq_decoder(policy: Any, fallback_factory: Callable[[], Any]) -> Any:
 
 def install_fast_host_jpeg_hook(streaming_server_cls: Any, stream_srv_mod: Any) -> None:
     """Wrap `StreamingInferenceServer._observation_from_message` with 3-cam parallel JPEG decode."""
+    if os.environ.get("ORA_PROFILE") == "oh-my-gah" and hasattr(sys.modules["__main__"], "SglangSession"):
+        from ora_ora.serving.preview_hooks import install_route_feedback
+
+        install_route_feedback(sys.modules["__main__"].SglangSession)
     if not _env_flag("ORA_FAST_HOST_PIPE") or getattr(streaming_server_cls, "_ora_ora_jpeg_patched", False):
         return
     from concurrent.futures import ThreadPoolExecutor
@@ -1312,7 +1350,10 @@ class _OraOraWsProxy:
                     if mtype == "start_episode" and msg.get("session_id"):
                         self._active_ws_sid = str(msg["session_id"])
                     elif mtype in ("export_gdn", "dump_gdn_state"):
-                        resp = await export_gdn_ws_rpc(self._backend, msg, self._active_ws_sid)
+                        if hasattr(self._backend, "export_direct_gdn"):
+                            resp = self._backend.export_direct_gdn(msg, self._active_ws_sid)
+                        else:
+                            resp = await export_gdn_ws_rpc(self._backend, msg, self._active_ws_sid)
                         await self._ws.send(_mp.packb(resp, use_bin_type=True))
                         continue
             yield payload

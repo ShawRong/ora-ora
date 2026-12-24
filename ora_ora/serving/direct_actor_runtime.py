@@ -1,0 +1,715 @@
+# Copyright 2026 Shuo Rong
+# SPDX-License-Identifier: Apache-2.0
+"""Single-session NVFP4 Actor. Run in a dedicated process with Ora and its
+SGLang serving directory and overlay on PYTHONPATH. No scheduler or ZMQ.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from copy import copy
+from dataclasses import dataclass
+from functools import wraps
+import os
+from pathlib import Path
+import re
+import socket
+import tempfile
+import time
+from typing import Any, Callable, Sequence
+
+
+@dataclass(frozen=True)
+class DirectActorConfig:
+    checkpoint: str | Path
+    profile: str = "ordinary"
+    max_context_tokens: int = 8192
+    mem_fraction: float = 0.72
+    lazy_suffix: bool = True
+    temporal_repeat: bool = True
+    enable_gdn_ring: bool = True
+    ring_slots: int = 4
+    verify_checksum: bool = True
+    fast_w8a8_prefill: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.profile not in ("ordinary", "oh-my-gah"):
+            raise ValueError("Unknown DirectActor profile")
+        if self.max_context_tokens < 8:
+            raise ValueError("KV window must fit an observation and seven decode rows")
+        if not 0.05 <= self.mem_fraction <= 0.95:
+            raise ValueError("mem_fraction must be in [0.05, 0.95]")
+        if not 2 <= self.ring_slots <= 16:
+            raise ValueError("ring_slots must be in [2, 16]")
+
+    # Export before Python startup if the Ora overlay is loaded by sitecustomize.
+    def environment(self) -> dict[str, str]:
+        fast = self.profile == "oh-my-gah" if self.fast_w8a8_prefill is None else self.fast_w8a8_prefill
+        w8a8 = "1" if fast else "0"
+        return {
+            "ORA_PROFILE": self.profile,
+            "PLAYGROUND_PRECISION": "mixed",
+            "SGLANG_DISABLE_SILU_FP4_QUANT_FUSION": "1",
+            "SGLANG_EXTERNAL_MODEL_PACKAGE": "ora_sglang_mixed",
+            "OMNI_ATTENTION_BACKEND": "flashinfer",
+            "OMNI_VISION_ATTENTION": "fa4",
+            "OMNI_GDN_PREFILL_GRAPH": "1" if self.lazy_suffix or self.temporal_repeat else "0",
+            "OMNI_VISION_GRAPH": "1",
+            "ORA_VISION_GRAPH_FA4": "1",
+            "ORA_OPT_KERNELS": "1",
+            "ORA_MIXED_PREFILL_W8A8": w8a8,
+            "ORA_MIXED_W8A8_PREFILL": w8a8,
+            "ORA_ACTION_HEAD_FAST": "1",
+            "ORA_ACTION_HEAD_ALL_STEPS": "1",
+            "ORA_FAST_HOST_PIPE": "1",
+        }
+
+
+@dataclass
+class DirectStepResult:
+    token_ids: list[int]
+    actions: Any  # Contiguous FP32 NumPy action chunk.
+    total_ms: float
+    prefill_used_graph: bool
+    decode_graph_steps: int
+    verified_steps: int
+
+
+class LazySuffixCache:
+    # Hold only coordinates. The previous turn still owns its KV and final token.
+    def __init__(self) -> None:
+        self.pending: tuple[int, int, int] | None = None
+
+    def defer(self, base: int, position: int, *, include_last: bool) -> None:
+        if self.pending is not None:
+            raise RuntimeError("Cannot overwrite a pending action suffix")
+        self.pending = (base, position, 3 if include_last else 2)
+
+    def flush(self, replay: Callable[[int, int, int], None]) -> int:
+        if self.pending is None:
+            return 0
+        base, position, width = self.pending
+        replay(base, position, width)
+        self.pending = None
+        return width
+
+    def reset(self) -> None:
+        self.pending = None
+
+
+class TemporalRepeatVerifier:
+    # A draft is valid only within one episode and between consecutive action turns.
+    def __init__(self) -> None:
+        self.previous = None
+
+    def reset(self) -> None:
+        self.previous = None
+
+    def remember(self, tokens) -> None:
+        if self.previous is None:
+            self.previous = tokens.clone()
+        else:
+            self.previous.copy_(tokens)
+
+    def verify(self, tokens, block_factory) -> int:
+        if self.previous is None or not tokens[:1].equal(self.previous[:1]):
+            return 0
+        block = block_factory()
+        block.ids.copy_(self.previous)
+        block.graph.replay()
+        count = int(block.accepted.item())
+        if not 1 <= count <= len(tokens):
+            raise RuntimeError("Invalid verified action prefix")
+        # The target has already corrected the next token. Decode will overwrite
+        # its stale KV and all subsequent rows using the restored recurrent state.
+        if count < len(tokens):
+            for dst, checkpoints in zip(block.live, block.saves, strict=True):
+                dst.copy_(checkpoints[count - 1])
+        return count
+
+
+def _inference(fn):
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        if self._closed:
+            raise RuntimeError("DirectActor is closed")
+        with self._torch.inference_mode():
+            return fn(self, *args, **kwargs)
+
+    return run
+
+
+def _decode_jpeg(raw: bytes | memoryview):
+    import torch
+    from torchvision.io import ImageReadMode, decode_jpeg
+
+    data = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+    return decode_jpeg(data, mode=ImageReadMode.RGB).permute(1, 2, 0).contiguous().numpy()
+
+
+def _image_spans(ids: Sequence[int], image_id: int, prefix: int) -> list[tuple[int, int]]:
+    spans = []
+    start = None
+    for pos, token in enumerate(ids, prefix):
+        if token == image_id:
+            if start is None:
+                start = pos
+        elif start is not None:
+            spans.append((start, pos - 1))
+            start = None
+    if start is not None:
+        spans.append((start, prefix + len(ids) - 1))
+    return spans
+
+
+def _literal_plan(text: str) -> str:
+    text = re.sub(r"</?think>|<\|(?:im_start|im_end|robot_task_done)\|>", "", text, flags=re.I).strip()
+    if len(text) <= 2400:
+        return text
+    cut = text[:2400]
+    end = max(cut.rfind("\n"), cut.rfind(" "))
+    return (cut[:end] if end > 1800 else cut).rstrip()
+
+
+def _pick(logits, allowed):
+    best = logits.index_select(0, allowed).argmax().reshape(1)
+    return allowed.index_select(0, best)
+
+
+class _RowProjection:
+    # Retain the M=1 FP8 reduction order while sharing NVFP4 MLP reads.
+    def __init__(self, method):
+        self.method = method
+
+    def apply(self, layer, x, bias=None):
+        import torch
+
+        return torch.cat([self.method.apply(layer, row, bias) for row in x.split(1)])
+
+
+class _ActionBlock:
+    # Capture either the five-slot target verification or a two/three-row suffix.
+    def __init__(self, runner: DirectActorRunner, base: int, position: int, width: int):
+        from sglang.srt.layers.attention.flashinfer_backend import DecodeMetadata
+
+        torch = runner._torch
+        self.runner = runner
+        self.key = (base, position)
+        self.verify = width == len(runner.allowed)
+        self.backend = copy(runner.model_runner.attn_backend)
+        self.full = self.backend.full_attn_backend = copy(self.backend.full_attn_backend)
+        self.linear = self.backend.linear_attn_backend = copy(self.backend.linear_attn_backend)
+        self.rows = []
+        self.metadata = []
+        # FlashInfer mutates the regular decode plan. Freeze one plan per causal prefix.
+        for i in range(width):
+            row = runner._decode_batch(base + i, position + i)
+            self.full.init_forward_metadata_out_graph(row)
+            (wrapper,) = self.full.decode_cuda_graph_metadata[1]
+            plan = copy(wrapper)
+            for name in ("_int_workspace_buffer", "_paged_kv_indptr_buf",
+                         "_paged_kv_indices_buf", "_paged_kv_last_page_len_buf"):
+                setattr(plan, name, getattr(wrapper, name).clone())
+            self.metadata.append(DecodeMetadata([plan]))
+            self.rows.append(row)
+        self.linear.init_forward_metadata(self.rows[-1])
+        self.batch = copy(self.rows[-1])
+        self.batch.batch_size = width
+        self.ids = torch.zeros(width, dtype=torch.long, device=runner.device)
+        if not self.verify:
+            self.ids[-2:].copy_(runner.terminators)
+        self.batch.input_ids = self.ids
+        self.batch.positions = torch.arange(position, position + width, device=runner.device)
+        self.batch.mrope_positions = self.batch.positions.repeat(3, 1)
+        self.batch._init_num_token_non_padded(device=runner.device, is_draft_worker=False)
+        self.live = runner._live_state()
+        self.saves = [t.new_empty((width - 1, *t.shape)) for t in self.live] if self.verify else []
+        self.graph = torch.cuda.CUDAGraph()
+        self.backend.forward = self._attention
+        try:
+            self._capture()
+        finally:
+            del self.backend.forward
+
+    def _attention(self, q=None, k=None, v=None, layer=None, forward_batch=None,
+                   save_kv_cache=True, mixed_qkv=None, a=None, b=None, **kwargs):
+        torch = self.runner._torch
+        outputs = []
+        if q is not None:
+            for i, row in enumerate(self.rows):
+                self.full.forward_metadata = self.metadata[i]
+                outputs.append(self.full.forward_decode(q[i:i+1], k[i:i+1], v[i:i+1], layer, row))
+            return torch.cat(outputs)
+
+        cache = self.runner.req_pool.mamba2_layer_cache(layer.layer_id)
+        src = [t[self.runner.mamba_pool_idx] for t in (*cache.conv, cache.temporal)]
+        for i, row in enumerate(self.rows):
+            x = (tuple(t[i:i+1] for t in mixed_qkv)
+                 if isinstance(mixed_qkv, tuple) else mixed_qkv[i:i+1])
+            outputs.append(self.linear.forward_decode(layer, row, x, a[i:i+1], b[i:i+1]))
+            if self.verify and i < len(self.rows) - 1:
+                for dst, state in zip(self.saves, src, strict=True):
+                    dst[i, self.layer_index].copy_(state)
+        self.layer_index += 1
+        if isinstance(outputs[0], tuple):
+            return torch.cat([o[0] for o in outputs], dim=1), torch.cat([o[1] for o in outputs])
+        return torch.cat(outputs, dim=1)
+
+    def _run(self):
+        from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+
+        self.layer_index = 0
+        model = self.runner.model_runner.model
+        with forward_context(ForwardContext(attn_backend=self.backend), forward_batch=self.batch):
+            hidden = model.model(input_ids=self.ids, positions=self.batch.mrope_positions, forward_batch=self.batch)
+            if self.layer_index != self.live[-1].size(0):
+                raise RuntimeError("Incomplete GDN checkpoint")
+            if self.verify:
+                tokens = self.runner.tokens
+                for i, allowed in enumerate(self.runner.allowed[1:]):
+                    logits = model.logits_processor._compute_lm_head(hidden[i:i+1], model.lm_head)[0]
+                    tokens[i+1:i+2].copy_(_pick(logits, allowed))
+                # Slot zero matched before replay. Later matches count only until the first miss.
+                self.accepted = (tokens[1:] == self.ids[1:]).int().cumprod(0).sum() + 1
+
+    def _capture(self):
+        torch = self.runner._torch
+        live = [*self.live, self.runner.tokens]
+        saved = [t.clone() for t in live]
+        model = self.runner.model_runner.model.model
+        methods = [(m, m.quant_method) for m in model.modules()
+                   if type(getattr(m, "quant_method", None)).__name__ == "TargetRowMethod"]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        try:
+            for module, method in methods:
+                module.quant_method = _RowProjection(method)
+            with torch.cuda.stream(stream):
+                self._run()
+                with torch.cuda.graph(self.graph, stream=stream):
+                    self._run()
+        finally:
+            for module, method in methods:
+                module.quant_method = method
+            torch.cuda.current_stream().wait_stream(stream)
+            for t, original in zip(live, saved, strict=True):
+                t.copy_(original)
+
+
+class DirectActorRunner:
+    # Own one worker, a permanent request slot and one CUDA stream per Actor process.
+    def __init__(self, config: DirectActorConfig):
+        self.config = config
+        self.suffix = LazySuffixCache()
+        self.verifier = TemporalRepeatVerifier()
+        self._blocks: dict[int, _ActionBlock] = {}
+        self._closed = False
+        self.gdn_ring = None
+        self._resources = ExitStack()
+        try:
+            self._start()
+            self.reset_episode()
+        except BaseException:
+            self.close()
+            raise
+
+    def _set_env(self, values: dict[str, str]) -> None:
+        for key, value in values.items():
+            if key in os.environ:
+                self._resources.callback(os.environ.__setitem__, key, os.environ[key])
+            else:
+                self._resources.callback(os.environ.pop, key, None)
+            os.environ[key] = value
+
+    def _start(self) -> None:
+        self._set_env(self.config.environment())
+        import sitecustomize  # noqa: F401  Ora overlay must precede SGLang.
+        import serve
+        import torch
+        from ora_ora.serving.fsq_gpu_decode import FsqGpuGraphDecoder
+
+        if torch.distributed.is_initialized():
+            raise RuntimeError("DirectActor needs its own worker process")
+        self._torch = torch
+        checkpoint = Path(self.config.checkpoint).resolve()
+        self.policy = serve.Policy(checkpoint, max_input_tokens=self.config.max_context_tokens)
+        protocol = self.policy.protocol
+        if len(protocol.action_schedule) != 5:
+            raise ValueError("DirectActor requires the five-slot NVFP4 policy")
+        vocab = {token for slot in protocol.action_schedule[1:] for token in slot}
+        vocab.update((protocol.stop_token_id, self.policy.newline_token_id,
+                      self.policy.terminal_id, self.policy.terminal_b_id))
+        self._set_env({
+            "OMNI_KEEP_ROUTES": f"{protocol.think_token_id},{self.policy.reply_start_id}",
+            "OMNI_ACTION_VOCAB": ",".join(map(str, sorted(vocab))),
+        })
+        self._start_worker(self._settings(serve, checkpoint))
+        self._allocate()
+        self.fsq_decoder = FsqGpuGraphDecoder.from_policy(self.policy, device=self.device)
+        self._resources.callback(self.fsq_decoder.close)
+        self._jpeg = self._resources.enter_context(ThreadPoolExecutor(max_workers=3))
+        if self.config.enable_gdn_ring:
+            self._open_ring()
+
+    def _settings(self, serve, checkpoint: Path) -> dict[str, Any]:
+        from ora.rl.rollout.sglang_serving import _ENGINE_CONTEXT_HEADROOM, SglangServingCfg
+
+        size = self.config.max_context_tokens
+        serving = SglangServingCfg(
+            max_context_tokens=size, max_running_requests=1,
+            max_total_tokens=size + _ENGINE_CONTEXT_HEADROOM,
+            mem_fraction_static=self.config.mem_fraction, attention_backend="flashinfer",
+        )
+        settings = serving.engine_settings(checkpoint)
+        shapes = tuple((*map(int, c.split("=")[1].split("x")), 3) for c in serve.DEFAULT_CAMERAS)
+        graphs = serve.graph_config(self.policy, shapes, 1, "breakable")
+        if self.config.lazy_suffix or self.config.temporal_repeat:
+            # The 917-token observation otherwise pads to 1152 rows.
+            graphs["prefill"]["bs"] = sorted(set(graphs["prefill"]["bs"]) | {928})
+        settings.update(
+            cuda_graph_config=graphs, chunked_prefill_size=16384, enable_deterministic_inference=False,
+            skip_tokenizer_init=True, one_model_vision_tail_graph=True, mm_attention_backend="fa4",
+            enable_mixed_chunk=True, disable_overlap_schedule=True, quantization="modelopt_fp4",
+            fp4_gemm_runner_backend="flashinfer_cutlass",
+        )
+        return settings
+
+    def _start_worker(self, settings: dict[str, Any]) -> None:
+        from sglang.srt.model_executor import one_model_vision_tail
+        from ora_ora.serving.vision_graph_sm120 import install_vision_tail_fa4
+
+        install_vision_tail_fa4(one_model_vision_tail)
+        from sglang.kernels.ops.mamba import triton_ops
+        from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.distributed import bootstrap, parallel_state
+        from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
+        from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
+        from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+        from sglang.srt.managers.mm_schedule import init_mm_embedding_cache
+        from sglang.srt.managers.tp_worker import TpModelWorker
+        from sglang.srt.plugins import load_plugins
+        from sglang.srt.runtime_context import SpawnRanks, publish
+        from sglang.srt.server_args import ServerArgs
+
+        load_plugins()
+        init_mm_embedding_cache(0)
+        args = ServerArgs(**settings)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        directory = self._resources.enter_context(tempfile.TemporaryDirectory(prefix="ora_direct_"))
+        self._set_env({
+            "SGLANG_HOST_IP": "127.0.0.1", "HOST_IP": "127.0.0.1",
+            "SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE": (Path(directory) / "init").as_uri(),
+        })
+        # Publish rank metadata only. No scheduler, tokenizer or detokenizer processes.
+        publish(args, role="scheduler", ranks=SpawnRanks(world_rank=0, dp_rank=0, gpu_id=0))
+        model_config = ModelConfig.from_server_args(args)
+        self._resources.callback(parallel_state.destroy_distributed_environment)
+        bootstrap.init_parallel_runtime(server_args=args, device="cuda", dist_port=port)
+        self._resources.callback(parallel_state.destroy_model_parallel)
+        bootstrap.init_layer_runtime(model_config=model_config)
+        init_mamba = getattr(triton_ops, "initialize_mamba_selective_state_update_backend", None)
+        if init_mamba is not None:
+            init_mamba(args)
+        initialize_fp8_gemm_config()
+        initialize_fp4_gemm_config()
+        initialize_bf16_gemm_config()
+        self.worker = TpModelWorker(server_args=args, gpu_id=0, nccl_port=port)
+        self.model_runner = self.worker.model_runner
+        self.model_runner.account_preloaded_weights(self.worker.preloaded_weights_bytes)
+        self.worker.alloc_memory_pool()
+        self.worker.init_attention_backends()
+        self.worker.init_cuda_graphs()
+        if getattr(self.model_runner.token_to_kv_pool, "post_capture_active", False):
+            self.model_runner.post_capture_resize_kv_pool()
+
+    def _allocate(self) -> None:
+        torch = self._torch
+        self.device = torch.device("cuda:0")
+        pool = self.req_pool = self.model_runner.req_to_token_pool
+        self.mamba_pool = pool.mamba_pool
+        if self.mamba_pool.enable_linear_replayssm:
+            raise ValueError("DirectActor requires ordinary GDN state")
+        # Slot zero is reserved for padding in both pools.
+        req = next((slot for slot in pool.free_slots if slot != 0), None)
+        if req is None:
+            raise RuntimeError("No free request slot")
+        pool.free_slots.remove(req)
+        slot = pool.mamba_allocator.alloc(1)
+        if slot is not None and int(slot[0]) == 0:
+            slot = pool.mamba_allocator.alloc(1)
+        if slot is None or int(slot[0]) <= 0:
+            raise RuntimeError("No free GDN slot")
+        self.mamba_pool_idx = int(slot[0])
+        pool.req_index_to_mamba_index_mapping[req] = self.mamba_pool_idx
+        size = self.config.max_context_tokens
+        kv = self.model_runner.token_to_kv_pool_allocator.alloc(size)
+        if kv is None:
+            raise RuntimeError("Insufficient KV capacity for DirectActor")
+        self._kv = kv.to(device=self.device, dtype=torch.long)
+        pool.req_to_token[req, :size] = self._kv
+
+        self._req_cpu = torch.tensor([req], dtype=torch.long)
+        self._req = self._req_cpu.to(self.device)
+        self._retained = [torch.tensor([value], device=self.device) for value in (False, True)]
+        self._input = torch.zeros(1, dtype=torch.long, device=self.device)
+        self._length = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self._length_cpu = torch.zeros(1, dtype=torch.int32)
+        self._position = torch.zeros_like(self._input)
+        self._mrope = torch.zeros((3, 1), dtype=torch.long, device=self.device)
+        self._start_loc = torch.zeros_like(self._length)
+        self._extend_len = torch.zeros_like(self._length)
+        self._prefix_len = torch.zeros_like(self._length)
+        protocol = self.policy.protocol
+        self.terminators = torch.tensor([protocol.stop_token_id, self.policy.newline_token_id],
+                                        dtype=torch.long, device=self.device)
+        self.allowed = [torch.tensor(slot, dtype=torch.long, device=self.device)
+                        for slot in protocol.action_schedule]
+        self.tokens = torch.zeros(len(self.allowed), dtype=torch.long, device=self.device)
+
+    def _open_ring(self) -> None:
+        from ora_ora.serving.gdn_transport_ring import (
+            GdnTensorSpec, PinnedShmGdnRing, resolve_ring_shm_path,
+        )
+
+        spec = GdnTensorSpec.from_mamba_pool(self.mamba_pool, self.mamba_pool_idx,
+                                             ring_slots=self.config.ring_slots)
+        if spec != GdnTensorSpec(ring_slots=self.config.ring_slots):
+            raise ValueError("Expected the canonical 24-layer Ora GDN layout")
+        shared = os.environ.get("ORA_GDN_RING_PATH") or os.environ.get("ORA_GDN_PAIR_ID")
+        path = resolve_ring_shm_path(pair_id=None if shared else f"direct_{os.getpid()}")
+        self.gdn_ring = PinnedShmGdnRing(path, spec=spec, role="actor", device=self.device,
+                                         create=True, unlink_on_close=not shared)
+        self._resources.callback(self.gdn_ring.close)
+
+    def _live_state(self):
+        cache = self.mamba_pool.mamba_cache
+        return [t[:, self.mamba_pool_idx] for t in (*cache.conv, cache.temporal)]
+
+    @_inference
+    def reset_episode(self) -> None:
+        self.suffix.reset()
+        self.verifier.reset()
+        for tensor in self._live_state():
+            tensor.zero_()
+        window = getattr(self.mamba_pool.mamba_cache, "intermediate_conv_window", None)
+        if window is not None:
+            window[:, self.mamba_pool_idx].zero_()
+        self.resident_tokens = self.next_position = self.physical_tokens = self.turn = 0
+
+    def _batch(self, mode, ids, start, length, length_cpu, positions, mrope, **extras):
+        from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardBatch
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        end = start + ids.numel()
+        batch = ForwardBatch(
+            forward_mode=mode, global_forward_mode=mode, batch_size=1, input_ids=ids,
+            req_pool_indices=self._req, out_cache_loc=self._kv[start:end],
+            seq_lens=length, seq_lens_cpu=length_cpu, seq_lens_sum=end,
+            positions=positions, mrope_positions=mrope, return_logprob=False,
+            is_prefill_only=False, spec_algorithm=SpeculativeAlgorithm.NONE,
+            capture_hidden_mode=CaptureHiddenMode.NULL, return_hidden_states_before_norm=False,
+            lora_ids=[None], rids=[f"direct:{self.turn}"], **extras,
+        )
+        translator = self.model_runner.kv_index_translator
+        translator.own_plan(batch).bind(batch, translator, cols=None)
+        batch._init_num_token_non_padded(device=self.device, is_draft_worker=False)
+        return batch
+
+    def _decode_batch(self, index, position):
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        self._length.fill_(index + 1)
+        self._length_cpu[0] = index + 1
+        self._position.fill_(position)
+        self._mrope.fill_(position)
+        return self._batch(
+            ForwardMode.DECODE, self._input, index, self._length, self._length_cpu,
+            self._position, self._mrope, is_extend_in_batch=False, can_run_decode_cuda_graph=True,
+        )
+
+    def _extend(self, prepared, ids, positions, *, reserve: int):
+        from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem, MultimodalInputs
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        torch = self._torch
+        prefix = self.resident_tokens
+        count = ids.numel()
+        end = prefix + count
+        if end + reserve > self.config.max_context_tokens:
+            raise ValueError("Turn exceeds the static KV window")
+        mm = None
+        if prepared.pixel_values is not None and prepared.image_grid_thw is not None:
+            image_id = self.policy.image_token_id
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE, hash=self.turn + 1, feature=prepared.pixel_values,
+                pad_value=image_id, offsets=_image_spans(ids.tolist(), image_id, prefix),
+                model_specific_data={"image_grid_thw": prepared.image_grid_thw},
+            )
+            mm = [MultimodalInputs(mm_items=[item], im_token_id=image_id)]
+        batch = self._batch(
+            ForwardMode.EXTEND, ids.to(self.device, dtype=torch.long, non_blocking=True), prefix,
+            torch.tensor([end], dtype=torch.int32, device=self.device), torch.tensor([end], dtype=torch.int32),
+            torch.arange(prefix, end, device=self.device),
+            positions.to(self.device, dtype=torch.long, non_blocking=True),
+            req_pool_indices_cpu=self._req_cpu, extend_num_tokens=count,
+            extend_seq_lens=self._extend_len.fill_(count), extend_prefix_lens=self._prefix_len.fill_(prefix),
+            extend_start_loc=self._start_loc, extend_seq_lens_cpu=[count], extend_prefix_lens_cpu=[prefix],
+            extend_logprob_start_lens_cpu=[0], mm_inputs=mm,
+            retained_recurrent_state=self._retained[self.physical_tokens > 0],
+            is_extend_in_batch=True, can_run_decode_cuda_graph=False, can_run_dp_prefill_cuda_graph=True,
+            contains_last_prefill_chunk=True,
+        )
+        return self.model_runner.forward(batch)
+
+    def _prepare(self, jpegs, state, prompt):
+        from ora.inference.streaming.backend import StreamingObservation
+
+        if isinstance(jpegs, StreamingObservation):
+            return self.policy.prepare_gpu(jpegs, prompt)
+        images = tuple(self._jpeg.map(_decode_jpeg, jpegs))
+        obs = StreamingObservation(observation_seq=self.turn, capture_time_ns=time.time_ns(),
+                                   deadline_budget_ms=5000.0, images=images, state=state)
+        return self.policy.prepare_gpu(obs, prompt)
+
+    @_inference
+    def prefill_opening(self, jpegs, state_np, prompt: str, authored_reasoning: str,
+                        max_text_tokens: int = 512) -> dict[str, Any]:
+        self.flush_suffix()
+        self.verifier.reset()
+        torch = self._torch
+        prepared = self._prepare(jpegs, state_np, prompt)
+        ids = prepared.input_ids
+        positions = prepared.position_ids.reshape(3, -1) + self.next_position
+        suffix = self.policy.authored_suffix(_literal_plan(authored_reasoning), max_text_tokens)
+        if suffix:
+            start = int(positions.max()) + 1
+            extra = torch.arange(start, start + len(suffix)).expand(3, -1)
+            ids = torch.cat((ids, torch.tensor(suffix, dtype=torch.long)))
+            positions = torch.cat((positions, extra), dim=1)
+        out = self._extend(prepared, ids, positions, reserve=0)
+        torch.cuda.synchronize(self.device)
+        self.resident_tokens += ids.numel()
+        self.physical_tokens += ids.numel()
+        self.next_position = int(positions.max()) + 1
+        self.turn += 1
+        return {"resident_tokens": self.resident_tokens, "next_position": self.next_position, "token_ids": suffix,
+                "used_prefill_graph": bool(out.can_run_graph)}
+
+    def _block(self, base, position, width):
+        block = self._blocks.get(width)
+        if block is None or block.key != (base, position):
+            block = self._blocks[width] = _ActionBlock(self, base, position, width)
+        return block
+
+    def _replay_suffix(self, base, position, width):
+        block = self._block(base, position, width)
+        if width == 3:
+            block.ids[:1].copy_(self.tokens[-1:])
+        block.graph.replay()
+
+    @_inference
+    def flush_suffix(self) -> None:
+        self.physical_tokens += self.suffix.flush(self._replay_suffix)
+
+    def _decode_one(self, token, index, position):
+        self._input.copy_(token)
+        return self.model_runner.forward(self._decode_batch(index, position))
+
+    def _decode_action(self, logits, base, position):
+        slots = len(self.allowed)
+        tokens = self.tokens
+        tokens[:1].copy_(_pick(logits, self.allowed[0]))
+        verified = 0
+        if self.config.temporal_repeat:
+            if self.verifier.previous is None:
+                # Capture during warmup, before the first partial or full match.
+                self._block(base, position, slots)
+                if self.config.lazy_suffix:
+                    self._block(base + slots, position + slots, 2)
+            else:
+                verified = self.verifier.verify(tokens, lambda: self._block(base, position, slots))
+
+        # Slot four is already known after consuming slot three.
+        defer_last = self.config.lazy_suffix and self.config.temporal_repeat and verified < slots
+        consumed = slots - int(defer_last)
+        hits = 0
+        for i in range(verified, consumed):
+            out = self._decode_one(tokens[i:i+1], base + i, position + i)
+            hits += int(out.can_run_graph)
+            if i + 1 < slots:
+                prediction = _pick(out.logits_output.next_token_logits[0], self.allowed[i + 1])
+                tokens[i+1:i+2].copy_(prediction)
+        if self.config.temporal_repeat:
+            self.verifier.remember(tokens)
+        if self.config.lazy_suffix:
+            self.suffix.defer(base + consumed, position + consumed, include_last=defer_last)
+        else:
+            for i, token in enumerate(self.terminators.split(1), slots):
+                hits += int(self._decode_one(token, base + i, position + i).can_run_graph)
+            consumed += 2
+        self.physical_tokens += consumed
+        return hits, verified
+
+    @_inference
+    def step_action_jpegs(self, jpegs: Sequence[bytes | memoryview], state_np, *,
+                          prompt=None, route_stats=None) -> DirectStepResult:
+        start = time.perf_counter()
+        # Enqueue the old tail before JPEG work and before overwriting any action KV.
+        self.flush_suffix()
+        prepared = self._prepare(jpegs, state_np, prompt)
+        ids = prepared.input_ids
+        positions = prepared.position_ids.reshape(3, -1) + self.next_position
+        position = int(positions.max()) + 1
+        out = self._extend(prepared, ids, positions, reserve=len(self.allowed) + 2)
+        logits = out.logits_output.next_token_logits[0]
+        if route_stats is not None:
+            torch = self._torch
+            scores = logits.index_select(0, self.allowed[0]).float()
+            think = logits[self.policy.protocol.think_token_id].float().reshape(1)
+            route = torch.cat((think, scores))
+            logp = scores.log_softmax(0)
+            values = torch.stack((route.softmax(0)[0], route.argmax() == 0, -(logp.exp() * logp).sum()))
+        hits, verified = self._decode_action(logits,
+                                             self.resident_tokens + ids.numel(), position)
+        token_ids = self.tokens.tolist()
+        if route_stats is not None:
+            prob, wanted, entropy = values.tolist()
+            route_stats.update({"server.p_think": prob, "server.want_think": bool(wanted),
+                                "server.action_entropy_h0": entropy})
+        actions = self.fsq_decoder.decode_sync(token_ids)
+        elapsed = (time.perf_counter() - start) * 1000
+        # Action KV is evicted. Only the opening prefix and GDN state persist.
+        self.physical_tokens += ids.numel()
+        self.turn += 1
+        return DirectStepResult(token_ids, actions, elapsed, bool(out.can_run_graph), hits, verified)
+
+    def export_gdn_pinned_shm(self, episode_id: str, session_id: str, seq: int) -> dict[str, Any]:
+        if self.gdn_ring is None:
+            return {"ok": False, "error": "gdn_ring_disabled"}
+        self.flush_suffix()
+        return self.gdn_ring.export_slot(
+            self.mamba_pool, self.mamba_pool_idx, sid=session_id, seq=seq, episode_id=episode_id,
+            pipelined=True, nonblocking=True, verify_checksum=self.config.verify_checksum,
+        )
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._blocks.clear()
+            self.verifier.reset()
+            self.suffix.reset()
+            self._resources.close()
+
+    def __enter__(self) -> DirectActorRunner:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+if __name__ == "__main__":
+    from ora_ora.serving.direct_actor_server import main
+
+    main(DirectActorRunner, DirectActorConfig)

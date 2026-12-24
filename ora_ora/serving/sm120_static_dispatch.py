@@ -458,6 +458,9 @@ def install_sglang_fp8_hook(
         _ACTIVE_DISPATCHER = disp
         return True
 
+    dual_pass = None
+    if (env or disp._env or os.environ).get("ORA_FP8_DUAL_PASS") == "1":
+        from ora_ora.kernels.fp8_fp16acc_sm120 import try_fp8_linear as dual_pass
     orig_apply = fp8_utils_module.apply_fp8_linear
     cap_fn = is_capturing_fn or _default_is_capturing
 
@@ -522,6 +525,10 @@ def install_sglang_fp8_hook(
             and weight_scale.dtype == torch.float32
             and weight_scale.numel() == weight.shape[1]
         ):
+            if dual_pass is not None:
+                out = dual_pass(input, weight.t(), weight_scale)
+                if out is not None:
+                    return out
             k, n = int(weight.shape[0]), int(weight.shape[1])
             m = int(input.numel() // k)
             is_cap = bool(cap_fn())

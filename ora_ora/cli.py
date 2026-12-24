@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ora_ora import __version__
-from ora_ora.config import RUNTIME_PROFILES, DeploymentConfig, load_deployment_config
+from ora_ora.config import ACTOR_RUNNERS, PREVIEW_KERNELS, RUNTIME_PROFILES, DeploymentConfig, load_deployment_config
 from ora_ora.connectors import CANONICAL_ORA_GDN_SPEC, VALID_TRANSPORTS, select_transport
 from ora_ora.coordinator import VALID_PRECISIONS
 from ora_ora.serving import (
@@ -99,6 +99,8 @@ def _merge_role_env(role_env: dict[str, str]) -> dict[str, str]:
     # Only an explicitly configured Actor drafter may enable MTP.
     env.pop("ORA_MTP_DRAFTER_CKPT", None)
     env.pop("DFLASH_SHORT_BLOCK", None)
+    for flag in PREVIEW_KERNELS:
+        env.pop("ORA_" + flag.upper(), None)
     existing_pp = env.get("PYTHONPATH", "")
     new_pp = role_env.get("PYTHONPATH", "")
     for k, v in role_env.items():
@@ -146,6 +148,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             thinker_precision=tp,
             model_dir=args.model_dir,
         )
+    if args.actor_runner:
+        cfg.actor.runner_mode = args.actor_runner
     if args.actor_checkpoint:
         cfg.actor.checkpoint = args.actor_checkpoint
     if args.thinker_checkpoint:
@@ -158,11 +162,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if args.w_wait_ms is not None:
         cfg.w_wait_ms = float(args.w_wait_ms)
     # A YAML setting alone must never switch ordinary serving to W8A8.
-    cfg.actor.mixed_prefill_w8a8 = args.fast_w8a8_prefill
+    cfg.actor.mixed_prefill_w8a8 = False
 
     serve_script = _resolve_serve_script(args)
     try:
-        plan = cfg.build_launch_plan(ora_serve_script=serve_script, runtime_profile=args.profile)
+        plan = cfg.build_launch_plan(ora_serve_script=serve_script, runtime_profile=args.profile,
+                                     fast_w8a8_prefill=args.fast_w8a8_prefill)
     except ValueError as exc:
         print(f"[ora-ora] {exc}", file=sys.stderr)
         return 2
@@ -315,15 +320,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument("--config", type=Path, default=None, help="Path to YAML deployment config")
     p_serve.add_argument("--precision", choices=VALID_PRECISIONS, default=None, help="Shared Actor+Thinker precision override")
+    p_serve.add_argument("--actor-runner", choices=ACTOR_RUNNERS, help="Override actor.runner_mode")
     p_serve.add_argument("--actor-precision", choices=VALID_PRECISIONS, default=None, help="Independent Fast-Actor precision (e.g. nvfp4)")
     p_serve.add_argument("--thinker-precision", choices=VALID_PRECISIONS, default=None, help="Independent Slow-Thinker precision (e.g. fp8)")
     p_serve.add_argument("--actor-checkpoint", default=None, help="Override Fast-Actor checkpoint path")
     p_serve.add_argument("--thinker-checkpoint", default=None, help="Override Slow-Thinker checkpoint path")
     p_serve.add_argument("--model-dir", default=None, help="Base directory for Ora checkpoints (default: $ORA_MODEL_DIR or ./models)")
-    p_serve.add_argument("--mtp-drafter", default=None, help="Optional Actor MTP checkpoint for --profile oh-my-gah")
+    p_serve.add_argument("--mtp-drafter", default=None, help="Actor checkpoint or temporal_repeat for --profile oh-my-gah")
     p_serve.add_argument("--transport", choices=VALID_TRANSPORTS, default=None, help="GDN StateConnector transport")
     p_serve.add_argument("--w-wait-ms", type=float, default=None, help="Mid-episode bounded wait ms (0 = pure async)")
-    p_serve.add_argument("--fast-w8a8-prefill", action="store_true", help="Opt-in fast W8A8 prefill for NVFP4 Attn/GDN layers (ORA_MIXED_PREFILL_W8A8=1; default 0 lossless)")
+    p_serve.add_argument("--fast-w8a8-prefill", action=argparse.BooleanOptionalAction, help="Opt-in fast W8A8 prefill for NVFP4 Attn/GDN layers (ORA_MIXED_PREFILL_W8A8=1; default 0 lossless)")
     p_serve.add_argument("--wait-ready", action="store_true", help="Wait for Actor port readiness before launching Thinker (always on in 1-GPU co-located mode)")
     p_serve.add_argument("--ready-timeout", type=float, default=300.0, help="Seconds to wait for Actor TCP readiness in serialized startup")
     p_serve.add_argument("--ora-root", default=None, help="Path to upstream amazon-far/Ora checkout (or $ORA_REPO_DIR)")

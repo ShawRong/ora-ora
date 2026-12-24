@@ -1,0 +1,46 @@
+# Use with --profile oh-my-gah. Set individual kernel flags to false to opt out.
+name: pair_2gpu_oh_my_gah_nvfp4
+profile: P2_pair_2gpu
+target_arch: sm_120a
+
+actor:
+  runner_mode: sglang
+  gpu_id: 0
+  port: 18060
+  max_clients: 1
+  max_context_tokens: 24576
+  mem_fraction_static: 0.72
+  precision: nvfp4
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  fsq_decode_gpu: true
+  vit_fp8: true
+  fused_norm_nvfp4: true
+  fp8_dual_pass: true
+  mtp_drafter:
+    enabled: true
+    checkpoint: temporal_repeat
+    short_block_size: 6
+
+thinker:
+  gpu_id: 1
+  port: 18061
+  max_clients: 1
+  max_context_tokens: 24576
+  mem_fraction_static: 0.80
+  precision: nvfp4
+  checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  dflash2_checkpoint: ${ORA_MODEL_DIR:-./models}/dflash2-nvfp4
+
+gdn_bridge:
+  transport: pinned_shm
+  verify_checksum: true
+
+coordinator:
+  sync_opening_think: true
+  w_wait_ms: 500.0
+  phase_gate:
+    enabled: true
+    max_stale_chunks: 8
+    joint_delta_thresh: 0.85
+    motion_defer_thresh: 0.35
+    max_phase_defers: 3

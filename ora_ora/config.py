@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from ora_ora.connectors import VALID_TRANSPORTS
+from ora_ora.serving.mtp_action_drafter import is_temporal_repeat
 from ora_ora.coordinator.bounded_wait import (
     VALID_BRIDGES,
     VALID_PRECISIONS,
@@ -24,6 +25,8 @@ except ImportError:
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
+ACTOR_RUNNERS = ("sglang", "direct_actor")
+PREVIEW_KERNELS = ("vit_fp8", "fused_norm_nvfp4", "fp8_dual_pass")
 RUNTIME_PROFILES = ("ordinary", "oh-my-gah")
 
 PRECISION_DEFAULTS: dict[str, dict[str, str]] = {
@@ -52,6 +55,8 @@ PRECISION_DEFAULTS: dict[str, dict[str, str]] = {
 
 _ALLOWED_TOP_KEYS = {"name", "profile", "target_arch", "actor", "thinker", "gdn_bridge", "coordinator"}
 _ALLOWED_ACTOR_KEYS = {
+    "runner_mode",
+    *PREVIEW_KERNELS,
     "gpu_id",
     "host",
     "port",
@@ -77,6 +82,7 @@ _ALLOWED_ACTOR_KEYS = {
     "mtp_drafter",
 }
 _ALLOWED_THINKER_KEYS = {
+    *PREVIEW_KERNELS,
     "enabled",
     "gpu_id",
     "host",
@@ -245,6 +251,22 @@ class ActorRoleConfig:
     fast_host_pipe: bool = True
     mixed_prefill_w8a8: bool = False
     mtp_drafter: MtpDrafterConfig = field(default_factory=MtpDrafterConfig)
+    runner_mode: str = "sglang"
+    vit_fp8: bool = True
+    fused_norm_nvfp4: bool = True
+    fp8_dual_pass: bool = True
+
+    @property
+    def temporal_repeat(self) -> bool:
+        return self.mtp_drafter.enabled and is_temporal_repeat(self.mtp_drafter.checkpoint)
+
+    @property
+    def actor_dflash2(self) -> str:
+        if self.runner_mode == "direct_actor":
+            return ""
+        if self.temporal_repeat and not self.dflash2_checkpoint:
+            return str(Path(self.checkpoint).parent / PRECISION_DEFAULTS[self.precision]["dflash2_subdir"])
+        return self.dflash2_checkpoint
 
 
 @dataclass
@@ -267,6 +289,9 @@ class ThinkerRoleConfig:
     vision_attention: str = "fa4"
     vision_graph: bool = True
     opt_kernels: bool = True
+    vit_fp8: bool = True
+    fused_norm_nvfp4: bool = True
+    fp8_dual_pass: bool = True
 
 
 @dataclass
@@ -322,6 +347,8 @@ class DeploymentConfig:
         return None
 
     def validate(self) -> dict[str, Any]:
+        if self.actor.runner_mode not in ACTOR_RUNNERS:
+            raise ValueError(f"Invalid actor.runner_mode={self.actor.runner_mode!r}")
         if self.actor.precision not in VALID_PRECISIONS:
             raise ValueError(f"Invalid actor.precision={self.actor.precision!r}")
         if self.thinker.precision not in VALID_PRECISIONS:
@@ -417,9 +444,9 @@ class DeploymentConfig:
 
     def configured_checkpoints(self) -> list[str]:
         ckpts = [self.actor.checkpoint]
-        if self.actor.dflash2_checkpoint:
-            ckpts.append(self.actor.dflash2_checkpoint)
-        if self.actor.mtp_drafter.enabled and self.actor.mtp_drafter.checkpoint:
+        if self.actor.actor_dflash2:
+            ckpts.append(self.actor.actor_dflash2)
+        if self.actor.mtp_drafter.enabled and not self.actor.temporal_repeat:
             ckpts.append(self.actor.mtp_drafter.checkpoint)
         if self.thinker.enabled:
             ckpts.append(self.thinker.checkpoint)
@@ -450,6 +477,7 @@ class DeploymentConfig:
         ora_serve_script: str = "serving/sglang/serve.py",
         python_executable: str | None = None,
         runtime_profile: str = "ordinary",
+        fast_w8a8_prefill: bool | None = None,
     ) -> dict[str, Any]:
         """Build portable environment + launch commands matching upstream `amazon-far/Ora` `serve.py`."""
         prec_info = self.validate()
@@ -458,15 +486,27 @@ class DeploymentConfig:
         if runtime_profile == "ordinary":
             self._validate_ordinary_weights()
         preview = runtime_profile == "oh-my-gah"
+        direct = self.actor.runner_mode == "direct_actor"
+        if direct:
+            if not preview or self.actor.precision != "nvfp4" or not self.actor.action_only:
+                raise ValueError("direct_actor requires an NVFP4 action-only Actor and --profile oh-my-gah")
+            if self.actor.max_clients not in (None, 1) or (self.actor.mtp_drafter.enabled and not self.actor.temporal_repeat):
+                raise ValueError("direct_actor supports one client and only the temporal_repeat drafter")
+            if self.thinker.enabled and self.gdn_bridge.gdn_mode != "off" and self.gdn_bridge.transport != "pinned_shm":
+                raise ValueError("direct_actor requires pinned_shm for live GDN transfer")
+        w8a8 = (preview or self.actor.mixed_prefill_w8a8) if fast_w8a8_prefill is None else fast_w8a8_prefill
         profile_env = {
             "ORA_PROFILE": runtime_profile,
-            "ORA_MIXED_PREFILL_W8A8": "1" if preview or self.actor.mixed_prefill_w8a8 else "0",
+            "ORA_MIXED_PREFILL_W8A8": "1" if w8a8 else "0",
         }
         py_bin = python_executable or sys.executable
         cross_gpu_gdn = self.thinker.enabled and self.gdn_bridge.gdn_mode != "off"
         overlay_dir = str(Path(ora_serve_script).parent / "overlay")
         pkg_parent = str(Path(__file__).resolve().parent.parent)
         pypath_entries = [overlay_dir, pkg_parent]
+        if preview:
+            serving_dir = Path(ora_serve_script).parent
+            pypath_entries += [str(serving_dir), str(serving_dir.parent.parent)]
         base_pythonpath = os.pathsep.join(pypath_entries)
 
         actor_env: dict[str, str] = {
@@ -491,49 +531,57 @@ class DeploymentConfig:
             actor_env["ORA_GDN_EXPORT_MODE"] = self.gdn_bridge.export_mode
             actor_env["ORA_GDN_RING_SLOTS"] = str(self.gdn_bridge.ring_slots)
             actor_env["ORA_GDN_VERIFY_CHECKSUM"] = "1" if self.gdn_bridge.verify_checksum else "0"
+        actor_dflash2 = self.actor.actor_dflash2
         if self.actor.precision == "nvfp4":
             actor_env["PLAYGROUND_PRECISION"] = "mixed"
             actor_env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = self.actor.external_model_package
             # Mandatory for NVFP4_AWQ parity (prevents skipped pre_quant_scale fusion bug)
             actor_env["SGLANG_DISABLE_SILU_FP4_QUANT_FUSION"] = "1"
-            if self.actor.dflash2_checkpoint:
+            if actor_dflash2:
                 actor_env["MIXED_DRAFT_CALIBRATION"] = str(
-                    Path(self.actor.dflash2_checkpoint) / "draft-calibration.json"
+                    Path(actor_dflash2) / "draft-calibration.json"
                 )
         if self.actor.mtp_drafter.enabled:
             actor_env["ORA_MTP_DRAFTER_CKPT"] = self.actor.mtp_drafter.checkpoint
-            actor_env["DFLASH_SHORT_BLOCK"] = str(self.actor.mtp_drafter.short_block_size)
+            if not direct:
+                actor_env["DFLASH_SHORT_BLOCK"] = str(self.actor.mtp_drafter.short_block_size)
+                actor_env["DFLASH_ACTION_SKIP"] = "1"
         if self.actor.fsq_decode_gpu:
             actor_env["ORA_FSQ_DECODE_GPU"] = "1"
 
         actor_cmd = [
             py_bin,
-            ora_serve_script,
+            *(["-m", "ora_ora.serving.direct_actor_runtime"] if direct else [ora_serve_script]),
             "--checkpoint",
             self.actor.checkpoint,
             "--host",
             self.actor.host,
             "--port",
             str(self.actor.port),
-            "--prefill-graph",
-            "breakable",
+            *(["--profile", runtime_profile] if direct else ["--prefill-graph", "breakable"]),
         ]
         if self.actor.max_clients is not None:
             actor_cmd += ["--max-clients", str(self.actor.max_clients)]
         if self.actor.mem_fraction_static is not None:
             # Upstream amazon-far/Ora serve.py exposes `--mem-fraction` (mapped to SGLang `mem_fraction_static`)
             actor_cmd += ["--mem-fraction", f"{self.actor.mem_fraction_static:g}"]
-        if self.actor.dflash2_checkpoint:
-            actor_cmd += ["--dflash", self.actor.dflash2_checkpoint]
+        if actor_dflash2:
+            actor_cmd += ["--dflash", actor_dflash2]
         if self.actor.max_context_tokens is not None:
             actor_cmd += ["--max-context-tokens", str(self.actor.max_context_tokens)]
-        if self.actor.chunked_prefill_size is not None:
+        if direct:
+            actor_env["OMNI_GDN_PREFILL_GRAPH"] = "1"
+            if cross_gpu_gdn:
+                actor_env["ORA_GDN_PAIR_ID"] = os.environ.get("ORA_GDN_PAIR_ID") or "default"
+            else:
+                actor_env["ORA_GDN_TRANSPORT"] = "off"
+        elif self.actor.chunked_prefill_size is not None:
             actor_cmd += ["--chunked-prefill", str(self.actor.chunked_prefill_size)]
-        if self.actor.quantization != "none":
+        if not direct and self.actor.quantization != "none":
             actor_cmd += ["--quantization", self.actor.quantization]
-        if self.actor.fp4_gemm_backend != "none":
+        if not direct and self.actor.fp4_gemm_backend != "none":
             actor_cmd += ["--engine-json", json.dumps({"fp4_gemm_runner_backend": self.actor.fp4_gemm_backend})]
-        if self.actor.action_only:
+        if not direct and self.actor.action_only:
             actor_cmd.append("--action-only")
 
         plan: dict[str, Any] = {
@@ -542,7 +590,7 @@ class DeploymentConfig:
             "runtime_profile": runtime_profile,
             "profile_notice": (
                 "oh-my-gah experimental preview enables W8A8 prefill. Outputs may differ from lossless W8A16."
-                if preview else None
+                if preview and w8a8 else ("oh-my-gah experimental preview with W8A16 prefill." if preview else None)
             ),
             "target_arch": self.target_arch,
             "deployment_mode": (
@@ -652,6 +700,13 @@ class DeploymentConfig:
                 "cmd": thinker_cmd,
             }
 
+        if preview:
+            plan["actor"]["runner_mode"] = self.actor.runner_mode
+            for key, role in (("actor", self.actor), ("thinker", self.thinker)):
+                if plan[key]:
+                    for flag in PREVIEW_KERNELS:
+                        enabled = role.opt_kernels and getattr(role, flag) and self.target_arch == "sm_120a"
+                        plan[key]["env"]["ORA_" + flag.upper()] = "1" if enabled else "0"
         return plan
 
 
@@ -686,7 +741,14 @@ def load_deployment_config(
             "gdn_bridge.gdn_mode parsed as boolean; quote \"off\" in YAML to ensure PyYAML parity."
         )
 
+    for role in (act_d, thk_d):
+        for flag in PREVIEW_KERNELS:
+            if flag in role and not isinstance(role[flag], bool):
+                raise ValueError(f"{flag} must be a boolean")
+
     actor_cfg = ActorRoleConfig(
+        runner_mode=act_d.get("runner_mode", "sglang"),
+        **{flag: act_d.get(flag, True) for flag in PREVIEW_KERNELS},
         gpu_id=int(act_d.get("gpu_id", 0)),
         host=str(act_d.get("host", "127.0.0.1")),
         port=int(act_d.get("port", 18060)),
@@ -723,6 +785,7 @@ def load_deployment_config(
     )
 
     thinker_cfg = ThinkerRoleConfig(
+        **{flag: thk_d.get(flag, True) for flag in PREVIEW_KERNELS},
         enabled=bool(thk_d.get("enabled", True)),
         gpu_id=int(thk_d.get("gpu_id", 1)),
         host=str(thk_d.get("host", "127.0.0.1")),
