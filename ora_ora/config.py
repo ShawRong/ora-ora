@@ -415,11 +415,25 @@ class DeploymentConfig:
             model_dir=model_dir,
         )
 
+    def _effective_actor_dflash2(self) -> str:
+        if self.actor.dflash2_checkpoint:
+            return self.actor.dflash2_checkpoint
+        if self.actor.mtp_drafter.enabled:
+            defaults = PRECISION_DEFAULTS.get(self.actor.precision)
+            if defaults:
+                return str(Path(self.actor.checkpoint).parent / defaults["dflash2_subdir"])
+        return ""
+
     def configured_checkpoints(self) -> list[str]:
         ckpts = [self.actor.checkpoint]
-        if self.actor.dflash2_checkpoint:
-            ckpts.append(self.actor.dflash2_checkpoint)
-        if self.actor.mtp_drafter.enabled and self.actor.mtp_drafter.checkpoint:
+        actor_dflash2 = self._effective_actor_dflash2()
+        if actor_dflash2:
+            ckpts.append(actor_dflash2)
+        if (
+            self.actor.mtp_drafter.enabled
+            and self.actor.mtp_drafter.checkpoint
+            and self.actor.mtp_drafter.checkpoint.strip().lower() != "temporal_repeat"
+        ):
             ckpts.append(self.actor.mtp_drafter.checkpoint)
         if self.thinker.enabled:
             ckpts.append(self.thinker.checkpoint)
@@ -429,8 +443,11 @@ class DeploymentConfig:
 
     # Match the official policy and DFlash2 layout used by scripts/download_models.sh.
     def _validate_ordinary_weights(self) -> None:
-        if self.actor.mtp_drafter.enabled:
-            raise ValueError("Actor MTP requires --profile oh-my-gah")
+        if (
+            self.actor.mtp_drafter.enabled
+            and self.actor.mtp_drafter.checkpoint.strip().lower() != "temporal_repeat"
+        ):
+            raise ValueError("External Actor MTP checkpoints require --profile oh-my-gah")
         roles = (self.actor, self.thinker) if self.thinker.enabled else (self.actor,)
         for role in roles:
             defaults = PRECISION_DEFAULTS[role.precision]
@@ -491,18 +508,20 @@ class DeploymentConfig:
             actor_env["ORA_GDN_EXPORT_MODE"] = self.gdn_bridge.export_mode
             actor_env["ORA_GDN_RING_SLOTS"] = str(self.gdn_bridge.ring_slots)
             actor_env["ORA_GDN_VERIFY_CHECKSUM"] = "1" if self.gdn_bridge.verify_checksum else "0"
+        actor_dflash2 = self._effective_actor_dflash2()
         if self.actor.precision == "nvfp4":
             actor_env["PLAYGROUND_PRECISION"] = "mixed"
             actor_env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = self.actor.external_model_package
             # Mandatory for NVFP4_AWQ parity (prevents skipped pre_quant_scale fusion bug)
             actor_env["SGLANG_DISABLE_SILU_FP4_QUANT_FUSION"] = "1"
-            if self.actor.dflash2_checkpoint:
+            if actor_dflash2:
                 actor_env["MIXED_DRAFT_CALIBRATION"] = str(
-                    Path(self.actor.dflash2_checkpoint) / "draft-calibration.json"
+                    Path(actor_dflash2) / "draft-calibration.json"
                 )
         if self.actor.mtp_drafter.enabled:
             actor_env["ORA_MTP_DRAFTER_CKPT"] = self.actor.mtp_drafter.checkpoint
             actor_env["DFLASH_SHORT_BLOCK"] = str(self.actor.mtp_drafter.short_block_size)
+            actor_env["DFLASH_ACTION_SKIP"] = "1"
         if self.actor.fsq_decode_gpu:
             actor_env["ORA_FSQ_DECODE_GPU"] = "1"
 
@@ -523,8 +542,8 @@ class DeploymentConfig:
         if self.actor.mem_fraction_static is not None:
             # Upstream amazon-far/Ora serve.py exposes `--mem-fraction` (mapped to SGLang `mem_fraction_static`)
             actor_cmd += ["--mem-fraction", f"{self.actor.mem_fraction_static:g}"]
-        if self.actor.dflash2_checkpoint:
-            actor_cmd += ["--dflash", self.actor.dflash2_checkpoint]
+        if actor_dflash2:
+            actor_cmd += ["--dflash", actor_dflash2]
         if self.actor.max_context_tokens is not None:
             actor_cmd += ["--max-context-tokens", str(self.actor.max_context_tokens)]
         if self.actor.chunked_prefill_size is not None:

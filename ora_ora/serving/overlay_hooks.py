@@ -727,7 +727,11 @@ def _patch_action_head_module(module: Any) -> None:
     """Install opt-in `ORA_ACTION_HEAD_FAST=1` & `ORA_ACTION_HEAD_ALL_STEPS=1` on upstream `action_head`."""
     if getattr(module, "_ora_ora_action_head_patched", False):
         return
-    if not (_env_flag("ORA_ACTION_HEAD_FAST") or _env_flag("ORA_ACTION_HEAD_ALL_STEPS")):
+    if not (
+        _env_flag("ORA_ACTION_HEAD_FAST")
+        or _env_flag("ORA_ACTION_HEAD_ALL_STEPS")
+        or bool(os.environ.get("ORA_MTP_DRAFTER_CKPT", "").strip())
+    ):
         return
 
     import torch
@@ -772,6 +776,10 @@ def _patch_action_head_module(module: Any) -> None:
 
         def _compute_lm_head_fast(self: Any, hidden_states: Any, lm_head: Any, embedding_bias: Any = None, *, out: Any = None) -> Any:
             sel = module._active[0]
+            if sel is None and os.environ.get("ORA_MTP_DRAFTER_CKPT", "").strip():
+                from ora_ora.serving import mtp_action_drafter as _mtp
+
+                _mtp.capture_prefill_hidden(hidden_states)
             if sel is None and _env_flag("ORA_ACTION_HEAD_ALL_STEPS") and os.environ.get("OMNI_ACTION_VOCAB"):
                 sel = _all_steps_ids(hidden_states.device)
             w = getattr(lm_head, "weight", None)
@@ -874,6 +882,39 @@ def _patch_dflash_serving_patches_module(module: Any) -> None:
         return f.pin_memory()
 
     module._forced_suffix = _safe_forced_suffix
+
+    if callable(getattr(module, "_skip_draft", None)):
+        def _mtp_skip_draft(worker: Any, batch: Any = None) -> None:
+            import torch
+
+            sampler, block = worker._draft_sampler, int(worker.block_size)
+            if sampler is None:
+                raise RuntimeError("DFLASH_ACTION_SKIP needs the folded draft sampler")
+            forced = module._forced_suffix(batch, block) if getattr(module, "_FORCED_DRAFTS", True) else None
+            mtp_draft = None
+            if os.environ.get("ORA_MTP_DRAFTER_CKPT", "").strip():
+                from ora_ora.serving import mtp_action_drafter as _mtp
+
+                mtp_draft = _mtp.draft_action_slots(batch, block, worker.device)
+
+            def forward(forward_batch: Any, *a: Any, **k: Any) -> Any:
+                bs = forward_batch.batch_size
+                bonus = forward_batch.input_ids.view(bs, block)[:, :1]
+                out = sampler.out[: bs * (block - 1)].view(bs, block - 1)
+                base = bonus.expand(bs, block - 1)
+                if mtp_draft is not None and mtp_draft.shape == base.shape:
+                    base = torch.where(mtp_draft >= 0, mtp_draft, base)
+                if forced is None:
+                    out.copy_(base)
+                else:
+                    f = forced.to(out.device, non_blocking=True)
+                    out.copy_(torch.where(f >= 0, f, base))
+                return types.SimpleNamespace(logits_output=None, can_run_graph=True)
+
+            worker.draft_model_runner.forward = forward
+
+        module._skip_draft = _mtp_skip_draft
+
     module._ora_ora_suffix_fix_patched = True
 
 
