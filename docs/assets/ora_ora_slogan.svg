@@ -80,17 +80,17 @@
     <polygon points="586,174 612,174 606,164 624,182 606,200 612,190 586,190" fill="#FDE047" filter="url(#glow)"/>
 
     <rect x="636" y="156" width="436" height="52" rx="10" fill="#0F172A" fill-opacity="0.92" stroke="#38BDF8" stroke-width="1.8"/>
-    <text x="656" y="177" font-size="11" font-weight="700" letter-spacing="1.2" fill="#7DD3FC">2-GPU 1+1 ORA-ORA (80 ACT + 6 THINK, v0.1)</text>
-    <text x="656" y="198" font-size="16" font-weight="800" fill="#4ADE80">7.90 Hz  ·  0.0 ms Think Stall (~119 ms Gap)  ·  1.7 ms GDN</text>
+    <text x="656" y="177" font-size="11" font-weight="700" letter-spacing="1.2" fill="#7DD3FC">ORA-ORA v0.3.0 (DIRECTACTOR · 1-GPU SHARED · 1+N)</text>
+    <text x="656" y="198" font-size="16" font-weight="800" fill="#4ADE80">15.94 Hz (62.8 ms)  ·  0.0 ms Stall  ·  10.58 Hz 1-GPU</text>
   </g>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
     <rect x="176" y="232" width="400" height="54" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
     <text x="196" y="254" font-size="14" font-weight="800" fill="#38BDF8">--profile ordinary</text>
-    <text x="196" y="274" font-size="12" fill="#CBD5E1">Lossless W8A16 · Official Weights · 23/30 Closed-Loop</text>
+    <text x="196" y="274" font-size="12" fill="#CBD5E1">Lossless W8A16 · 71.5 ms DirectActor · 23/30 Closed-Loop</text>
 
     <rect x="604" y="232" width="420" height="54" rx="12" fill="url(#omgPill)" stroke="#FDE047" stroke-width="1.8"/>
-    <text x="624" y="254" font-size="14" font-weight="900" fill="#FEF08A">--profile oh-my-gah  ⚡ PREVIEW</text>
-    <text x="624" y="274" font-size="12" fill="#FFF7ED">Experimental W8A8 prefill · Outputs may differ</text>
+    <text x="624" y="254" font-size="14" font-weight="900" fill="#FEF08A">--profile oh-my-gah  ⚡ v0.3.0</text>
+    <text x="624" y="274" font-size="12" fill="#FFF7ED">62.75 ms (15.94 Hz) · 13.87 GiB 1-GPU 1+1 · 25/30 Closed-Loop</text>
   </g>
 </svg>

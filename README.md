@@ -175,14 +175,15 @@ The Thinker returned **0/186 (0.00%)** empty plans and imported **156/156 (100%)
 
 ### Serving latency
 
-The following serving, component and simulation tables retain the v0.1 results.
-
 | Deployment | Action P50 / P95 | **Max Gap** | **Mid-Episode Think Stall** | Live GDN | **Effective Hz** |
 | :--- | :---: | ---: | ---: | ---: | ---: |
 | 1-GPU unified (`Ora-FP8`, baseline) | 206.4 / 215.6 ms | 1,095.7 ms | 3,787.8 ms | N/A | **3.87 Hz** |
-| **Ora-Ora `1+1`** (`pair_2gpu_fp8.yaml`) | **129.9 / 131.4 ms** | **~132 ms** | **0.0 ms** | **1.71 ms** | **7.15 Hz** (`1.85×`) |
-| **Ora-Ora `1+1`** (`pair_2gpu_nvfp4.yaml`) | **117.5 / 118.9 ms** | **~120 ms** | **0.0 ms** | **1.70 ms** | **7.86 Hz** (`2.03×`) |
-| **Ora-Ora `1+1`** (`pair_2gpu_mixed_nvfp4_fp8.yaml`) | **116.9 / 118.4 ms** | **~119 ms** | **0.0 ms** | **1.66 ms** | **7.90 Hz** (`2.04×`) |
+| **Ora-Ora `1+1` SGLang** (`pair_2gpu_fp8.yaml`) | **129.9 / 131.4 ms** | **~132 ms** | **0.0 ms** | **1.71 ms** | **7.15 Hz** (`1.85×`) |
+| **Ora-Ora `1+1` SGLang** (`pair_2gpu_nvfp4.yaml`) | **117.5 / 118.9 ms** | **~120 ms** | **0.0 ms** | **1.70 ms** | **7.86 Hz** (`2.03×`) |
+| **Ora-Ora `1+1` SGLang** (`pair_2gpu_mixed_nvfp4_fp8.yaml`) | **116.9 / 118.4 ms** | **~119 ms** | **0.0 ms** | **1.66 ms** | **7.90 Hz** (`2.04×`) |
+| **Ora-Ora `v0.3` 1-GPU Shared-Weight `1+1`** (`13.87 GiB`) | **77.8 / 110.6 ms** | **137.8 ms** (`-87.4%`) | Interleaved | **0.042 ms** (D2D) | **10.58 Hz** (`2.73×`) |
+| **Ora-Ora `v0.3` DirectActor** (`NVFP4`, lossless `W8A16`) | **71.5 / 73.5 ms** | — | **0.0 ms** (`1+1`) | **1.7 ms** (ring) | **13.99 Hz** (`2.93×` vs B0 FP8) |
+| **Ora-Ora `v0.3` DirectActor** (`NVFP4`, `oh-my-gah` `W8A8`) | **62.8 / 64.9 ms** | **84.7 ms** (`v0.2` 1+1) | **0.0 ms** (`1+1`) | **1.7 ms** (ring) | **15.94 Hz** (`3.34×` vs B0 FP8) |
 
 The unified FP8 runs had 75–77 actions and 19–20 planning calls. Each pair ran 80 actions
 and six planning calls. The rates reflect both GPU count and planning frequency.
@@ -214,6 +215,7 @@ The real-time `abc-sim` runs covered **6 multi-step manipulation tasks × 5 matc
 | `Ora-FP8` baseline (file GDN sync) | **23 / 30 (76.7%)** | 9 / 30 (30.0%) | 32.47 s | 0.54% | 302.1 ms |
 | **Ora-Ora** (`Ora-FP8`, GDN Ring) | **23 / 30 (76.7%)** | **14 / 30 (46.7%)** | **29.57 s** | **0.00%** | **1.82 ms** (`100%`) |
 | **Ora-Ora** (`Ora-NVFP4`, lossless `W8A16`) | **23 / 30 (76.7%)** | **15 / 30 (50.0%)** | **27.56 s** | **0.51%** | **1.71 ms** (`98.8%`) |
+| **Ora-Ora `v0.2/v0.3`** (`Ora-NVFP4`, `--profile oh-my-gah`) | **25 / 30 (83.3%)** | 13 / 30 (43.3%) | 29.75 s | **0.00%** (`0/186`) | **156/156 (`100%`)** |
 
 ## Roadmap
 
