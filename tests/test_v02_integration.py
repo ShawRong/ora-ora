@@ -46,7 +46,7 @@ class TestLaunch(unittest.TestCase):
 
     def test_ordinary_defaults_to_temporal_repeat(self):
         with patch.dict(os.environ, {**dict.fromkeys(FLAGS, "1"), "ORA_MTP_DRAFTER_CKPT": "external"}):
-            plan = dry_run("--config", str(PAIR))
+            plan = dry_run("--config", str(PAIR), "--actor-runner", "sglang")
             self.assertEqual(plan["runtime_profile"], "ordinary")
             self.assertTrue(plan["actor"]["mtp_enabled"])
             self.assertEqual(plan["actor"]["env"]["ORA_MTP_DRAFTER_CKPT"], "temporal_repeat")
@@ -62,15 +62,21 @@ class TestLaunch(unittest.TestCase):
     def test_pair_preview(self):
         plan = dry_run("--profile", "oh-my-gah", "--config", str(PAIR), "--model-dir", "/opt/models")
         actor = plan["actor"]
-        self.assertEqual(actor["runner_mode"], "sglang")
-        self.assertEqual(actor["env"]["DFLASH_ACTION_SKIP"], "1")
-        self.assertEqual(actor["env"]["DFLASH_SHORT_BLOCK"], "6")
+        self.assertEqual(actor["runner_mode"], "direct_actor")
+        self.assertEqual(actor["cmd"][1:3], ["-m", "ora_ora.serving.direct_actor_runtime"])
+        self.assertNotIn("--dflash", actor["cmd"])
         self.assertEqual(actor["env"]["ORA_MTP_DRAFTER_CKPT"], "temporal_repeat")
         self.assertNotIn("ORA_MTP_DRAFTER_CKPT", plan["thinker"]["env"])
+        self.assertIn("/opt/models/dflash2-nvfp4", plan["thinker"]["cmd"])
         for role in (actor, plan["thinker"]):
-            self.assertIn("/opt/models/dflash2-nvfp4", role["cmd"])
             self.assertEqual(role["env"]["ORA_MIXED_PREFILL_W8A8"], "1")
             self.assertTrue(all(role["env"][flag] == "1" for flag in FLAGS))
+        # Opting back into SGLang Actor keeps DFlash2 + short-block action skip wired
+        sgl_plan = dry_run("--profile", "oh-my-gah", "--config", str(PAIR), "--actor-runner", "sglang", "--model-dir", "/opt/models")
+        self.assertEqual(sgl_plan["actor"]["runner_mode"], "sglang")
+        self.assertEqual(sgl_plan["actor"]["env"]["DFLASH_ACTION_SKIP"], "1")
+        self.assertEqual(sgl_plan["actor"]["env"]["DFLASH_SHORT_BLOCK"], "6")
+        self.assertIn("/opt/models/dflash2-nvfp4", sgl_plan["actor"]["cmd"])
 
     def test_runner_switch_rederives_checkpoints(self):
         cfg = load_deployment_config(SINGLE, env={"ORA_MODEL_DIR": "/opt/weights"})

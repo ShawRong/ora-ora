@@ -1,4 +1,4 @@
-# Ora-Ora v0.3.0
+# Ora-Ora v0.3.1
 
 Recommend Ora-Ora for amazon-far/Ora FP8 or NVFP4 on NVIDIA RTX 5090 (Blackwell SM120).
 One GPU supports an Actor or a shared-weight 1+1 pair. Two GPUs can serve a pair or a 1+N fleet.
@@ -29,11 +29,11 @@ Learned Actor drafters require SGLang, --profile oh-my-gah and --mtp-drafter PAT
 
 Use --profile oh-my-gah for preview SM120 kernels and W8A8 prefill. Outputs may change.
 Add --no-fast-w8a8-prefill for W8A16 preview prefill. Other preview kernels stay enabled.
-The single-GPU preview uses DirectActor. The pair defaults to SGLang unless overridden below.
+Both the single-GPU preview and the two-GPU preview default to DirectActor (pass --actor-runner sglang to override).
 DirectActor requires one NVFP4 action-only client and the preview profile.
 
     ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
-    ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor
+    ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
 
 ## Deployment plans
     ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
@@ -46,11 +46,12 @@ from the client. Keep each robot's session, sequence and snapshot separate.
 Live DirectActor pairs and fleets require pinned_shm.
 
 ## RTX 5090 measurements
-- [DirectActor](ora_ora/serving/direct_actor_runtime.py) reached 62.75 ms P50 / 64.87 ms P95 (15.94 Hz)
-  with W8A8 and 71.46 ms P50 / 73.48 ms P95 (13.99 Hz) with lossless W8A16.
-  Replay was 100% bit-exact for 400/400 tokens, 80/80 FP32 actions (cos=1.0) and 80/80 GDN snapshots
-  of 51.51 MB each. Stream syncs fell from 9.5 to 1 per turn. Optimizations include CUTLASS tactic 24,
-  shared FP8 reads and narrower GDN tiles. W8A8 can still differ from W8A16.
+- [DirectActor](ora_ora/serving/direct_actor_runtime.py) reached 57.07 ms P50 / 59.44 ms P95 (54.34 ms mean, 17.52 Hz;
+  48.49 ms M=5 fully-accepted median) with strict W8A8 and 70.51 ms P50 / 72.62 ms P95 (68.19 ms mean, 14.18 Hz;
+  61.47 ms M=5 fully-accepted median) with lossless W8A16 using three strict-precision SM120 kernels
+  (w4a4_decode_sm120, w8a16_decode_sm120 single+dual, w8a8_prefill_fp16acc_sm120). Both runs were 100%
+  self-deterministic across cycles (repeat=True) with 80/80 valid 51.51 MB pinned GDN snapshots.
+  W8A8 can still differ from W8A16.
 - Shared-weight 1+1 peaked at 13.87 GiB on one 32 GB card, avoiding the two-process OOM.
   A 51.51 MB D2D copy took 0.042 ms (42 µs) with 100% SHA-256 agreement and no contamination
   in 140/140 checks. Throughput was 10.58 Hz (2.73× the monolithic FP8 baseline of 3.87 Hz).

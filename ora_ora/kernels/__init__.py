@@ -1,3 +1,5 @@
+# Copyright 2026 Shuo Rong
+# SPDX-License-Identifier: Apache-2.0
 """Opt-in SM120 inference kernels. Prepare weights and warm up before graph capture."""
 
 from typing import Any
@@ -18,23 +20,31 @@ def _check(t: Any, device: Any, dtype: Any, size: int, alignment: int = 1) -> No
         raise ValueError(f"Expected {size} contiguous {dtype} elements on {device}, alignment {alignment}")
 
 
+_MODULE_EXPORTS: dict[str, str] = {
+    "HybridFP8VisionSM120": "vit_fp8_sm120",
+    "install_hybrid_fp8_vision": "vit_fp8_sm120",
+    "FusedNormQuantNVFP4SM120": "fused_norm_nvfp4_sm120",
+    "DualPassFP8LinearSM120": "fp8_fp16acc_sm120",
+    "SingleGemmThreeTermNVFP4SM120": "fp8_fp16acc_sm120",
+    "try_fp8_linear": "fp8_fp16acc_sm120",
+    "w4a4_decode_mm_fp4_sm120": "w4a4_decode_sm120",
+    "w8a16_decode_sm120": "w8a16_decode_sm120",
+    "w8a16_dual_proj_sm120": "w8a16_decode_sm120",
+    "per_token_quant_fp8_fp16safe": "w8a8_prefill_fp16acc_sm120",
+    "w8a8_gemm_fp16acc_sm120": "w8a8_prefill_fp16acc_sm120",
+    "w8a8_prefill_linear_fp16acc": "w8a8_prefill_fp16acc_sm120",
+}
+
+
 def __getattr__(name: str) -> Any:
     from importlib import import_module
 
-    if name not in __all__:
+    module = _MODULE_EXPORTS.get(name)
+    if module is None:
         raise AttributeError(name)
-    if name in ("HybridFP8VisionSM120", "install_hybrid_fp8_vision"):
-        module = "vit_fp8_sm120"
-    elif name == "FusedNormQuantNVFP4SM120":
-        module = "fused_norm_nvfp4_sm120"
-    else:
-        module = "fp8_fp16acc_sm120"
     value = getattr(import_module(f".{module}", __name__), name)
     globals()[name] = value
     return value
 
 
-__all__ = [
-    "HybridFP8VisionSM120", "install_hybrid_fp8_vision", "FusedNormQuantNVFP4SM120",
-    "DualPassFP8LinearSM120", "SingleGemmThreeTermNVFP4SM120", "try_fp8_linear",
-]
+__all__ = list(_MODULE_EXPORTS.keys())

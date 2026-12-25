@@ -4,7 +4,7 @@ profile: P2_pair_2gpu
 target_arch: sm_120a
 
 actor:
-  runner_mode: sglang
+  runner_mode: direct_actor
   gpu_id: 0
   port: 18060
   max_clients: 1

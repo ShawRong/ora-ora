@@ -3,7 +3,7 @@ name: ora-ora
 description: Deploy, benchmark, or accelerate amazon-far/Ora on NVIDIA RTX 5090 / Blackwell GPUs with Ora-Ora disaggregated Thinker-Actor serving, O(1) GDN state ring, and SM120 kernels.
 ---
 
-# Ora-Ora v0.3.0
+# Ora-Ora v0.3.1
 
 Run commands from the Ora-Ora checkout. For a CPU plan, install the CLI and append
 `--dry-run` to a launch below. For GPU serving, use Linux, Python 3.12, CUDA 13.0
@@ -50,11 +50,11 @@ ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nv
 
 The pair uses GPU 0 for actions and GPU 1 for planning. Use a [coordinator](../../docs/ARCHITECTURE.md)
 to drive both WebSockets and request GDN transfers. Keep `pinned_shm` for live DirectActor pairs and fleets.
-Omit the runner override in the second command to benchmark the SGLang Actor.
+The `oh-my-gah` pair defaults to DirectActor; pass `--actor-runner sglang` to benchmark the SGLang Actor instead.
 
 ```bash
 ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
 ```
 
 ## One GPU, shared-weight `1+1`
@@ -86,15 +86,15 @@ with the Thinker result. Poll each robot before dispatching its next plan.
 
 ## RTX 5090 reference measurements
 
-| [DirectActor](../../ora_ora/serving/direct_actor_runtime.py) | P50 | P95 | Rate |
-|---|---:|---:|---:|
-| W8A8 | 62.75 ms | 64.87 ms | 15.94 Hz |
-| Lossless W8A16 | 71.46 ms | 73.48 ms | 13.99 Hz |
+| [DirectActor](../../ora_ora/serving/direct_actor_runtime.py) | P50 | P95 | Mean | `M=5` Full P50 | Rate |
+|---|---:|---:|---:|---:|---:|
+| Strict W8A8 (`oh-my-gah`) | 57.07 ms | 59.44 ms | 54.34 ms | 48.49 ms | 17.52 Hz |
+| Lossless W8A16 | 70.51 ms | 72.62 ms | 68.19 ms | 61.47 ms | 14.18 Hz |
 
-- The reference replay was 100% bit-exact across 400/400 tokens, 80/80 FP32 actions
-  (cos=1.0) and 80/80 GDN snapshots of 51.51 MB each. Stream syncs fell from 9.5 to 1
-  per turn. The runtime used CUTLASS tactic 24, shared FP8 reads and narrower GDN tiles.
-  Check each precision against its own reference.
+- Both DirectActor runs were 100% self-deterministic across repeated cycles (`repeat=True`)
+  with 80/80 valid 51.51 MB pinned GDN snapshots, wiring `w4a4_decode_sm120`, `w8a16_decode_sm120`
+  (single + fused dual projection), and `w8a8_prefill_fp16acc_sm120` (under W8A8).
+  Stream syncs fell from 9.5 to 1 per turn. Check each precision against its own reference.
 - Shared-weight `1+1` avoided the two-process OOM and peaked at 13.87 GiB.
   The 51.51 MB D2D copy took 0.042 ms (42 µs). SHA-256 matched in 100% of checks,
   with zero contamination in 140/140 checks. The pair reached 10.58 Hz (2.73× the

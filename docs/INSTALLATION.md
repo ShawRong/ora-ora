@@ -80,15 +80,15 @@ To use a learned Actor drafter, select SGLang and pass `--profile oh-my-gah` wit
 
 ## DirectActor preview
 
-The [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) selects DirectActor.
-For the [two-GPU preview](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml), override the SGLang Actor
-with `--actor-runner direct_actor`. On either topology, DirectActor requires
+The [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) and the
+[two-GPU preview](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml) both select DirectActor by default
+(pass `--actor-runner sglang` to use the SGLang Actor instead). On either topology, DirectActor requires
 `--profile oh-my-gah`, NVFP4 and one action-only client. Add `--no-fast-w8a8-prefill` for W8A16 prefill.
 Other preview kernels stay enabled.
 
 ```bash
 ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml --dry-run
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor --dry-run
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --dry-run
 ```
 
 ## State transfer and deployment options

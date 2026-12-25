@@ -5,7 +5,7 @@
 <br/>
 
 <p>
-  <a href="pyproject.toml"><img src="docs/assets/badges/version.svg" alt="Release: v0.3.0" height="24"/></a>
+  <a href="pyproject.toml"><img src="docs/assets/badges/version.svg" alt="Release: v0.3.1" height="24"/></a>
   <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="License: Apache-2.0" height="24"/></a>
   <a href="pyproject.toml"><img src="docs/assets/badges/python.svg" alt="Python 3.12+" height="24"/></a>
   <a href="#merry-christmas"><img src="docs/assets/badges/holiday.svg" alt="Merry Christmas: Dec 25, 2026" height="24"/></a>
@@ -29,16 +29,17 @@ episodes by 30 s. The NVFP4 preview completed **25/30** by 60 s.
 
 ![Ora-Ora serving profiles and measured action rates](docs/assets/ora_ora_slogan.svg)
 
-**v0.3.0** · Standalone DirectActor reached **62.75 ms P50** with W8A8 on RTX 5090. A shared-weight
-Thinker–Actor pair ran on one 32 GB card, and a single Thinker served two robots with
-isolated state. [See the measurements and verification counts](docs/RESULTS.md).
+**v0.3.1** · Standalone DirectActor reached **57.07 ms P50 / 59.44 ms P95 (17.52 Hz)** with strict W8A8
+and **70.51 ms P50 (14.18 Hz)** with lossless W8A16 on RTX 5090 using three new SM120 kernels
+(`w4a4_decode_sm120`, `w8a16_decode_sm120`, `w8a8_prefill_fp16acc_sm120`), and the two-GPU `oh-my-gah`
+pair now defaults to DirectActor. [See the measurements and verification counts](docs/RESULTS.md).
 
 ## Key Contributions
 
 - **Asynchronous planning.** The [coordinator](docs/ARCHITECTURE.md) bounds how long the Actor waits and checks late plans before applying them. Each role can use its own precision.
 - **Fixed-size state transfer.** The Actor sends 51.51 MB across 24 GDN layers regardless of context length. A four-chunk pinned shared-memory ring overlaps transfers between GPUs without requiring NVLink or peer access. Live transfers took **1.66–1.71 ms** with about **0.24 ms** of Actor stall. A separate two-process ring microbenchmark measured 1.44 ms (154×).
 - **Speculative decoding.** The SGLang Thinker uses Ora-DFlash2 for text. Action-only Actors default to zero-weight `TemporalRepeat`, which proposes tokens from the previous action for target verification. DirectActor supports exact GDN rollback.
-- **SM120 kernels.** Ora-Ora selects kernels by shape and precision, including Split-K W8A16 and graph-only `cute-dsl`. It uses CUDA Graphs for FA4 vision and FP32 FSQ decoding (0.237 ms) and limits the action head to a 4,102-row vocabulary.
+- **SM120 kernels.** Ora-Ora ships strict-precision RTX 5090 (`sm_120a`) kernels for W4A4 NVFP4 small-M decode, W8A16 FP8 single and fused dual-projection decode, and single-pass W8A8 FP8-FP16-acc prefill with K-tile FP32 promotion, alongside CUDA Graphs for FA4 vision, FP32 FSQ decoding (0.237 ms), and a 4,102-row action head.
 
 ## Quickstart
 
@@ -77,14 +78,15 @@ ora-ora serve --config configs/pair_2gpu_nvfp4.yaml
 
 ### DirectActor preview
 
-Both profiles default to TemporalRepeat for action-only Actors. The [single-GPU preview](configs/single_gpu_actor_oh_my_gah_nvfp4.yaml)
-uses DirectActor by default. The [two-GPU preview](configs/pair_2gpu_oh_my_gah_nvfp4.yaml) defaults to SGLang.
-Use `--actor-runner direct_actor` for one action-only client with a separate SGLang Thinker.
+Both profiles default to TemporalRepeat for action-only Actors. Both the
+[single-GPU preview](configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) and the
+[two-GPU preview](configs/pair_2gpu_oh_my_gah_nvfp4.yaml) now use DirectActor by default
+(pass `--actor-runner sglang` on the pair to use SGLang Actor instead).
 Run one command at a time after setup, or append `--dry-run` to inspect the plan.
 
 ```bash
 ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
 ```
 
 Add `--no-fast-w8a8-prefill` for W8A16 prefill. Other preview kernels remain enabled.
@@ -137,14 +139,14 @@ for workload definitions, component ablations and verification counts.
 | 1-GPU unified FP8 baseline | 206.4 / 215.6 ms | 1,095.7 ms | 3,787.8 ms | — | 3.87 Hz |
 | 2-GPU SGLang `1+1` (NVFP4 / FP8) | 116.9 / 118.4 ms | ~119 ms | 0.0 ms | 1.66 ms | 7.90 Hz |
 | 1-GPU shared-weight `1+1` (NVFP4) | 77.8 / 110.6 ms | 137.8 ms | Interleaved | 0.042 ms (D2D) | 10.58 Hz |
-| Standalone DirectActor (NVFP4, W8A16) | **71.46 / 73.48 ms** | — | — | — | **13.99 Hz** |
-| Standalone DirectActor (NVFP4, W8A8) | **62.75 / 64.87 ms** | — | — | — | **15.94 Hz** |
+| Standalone DirectActor (NVFP4, W8A16) | **70.51 / 72.62 ms** | — | — | — | **14.18 Hz** |
+| Standalone DirectActor (NVFP4, W8A8) | **57.07 / 59.44 ms** | — | — | — | **17.52 Hz** |
 
 The first three rates include planning. GPU count and planning frequency vary across runs.
-Standalone DirectActor rates cover actions alone.
-Both DirectActor runs used `--profile oh-my-gah`. The reference replay matched
-**400/400 action tokens**, **80/80 FP32 actions** (cosine similarity 1.0) and
-**80/80 GDN snapshots** byte for byte. W8A8 and W8A16 can produce different outputs.
+Standalone DirectActor rates cover actions alone (`M=5` fully-accepted median: **48.49 ms** W8A8,
+**61.47 ms** W8A16; mean **54.34 ms** W8A8, **68.19 ms** W8A16). Both DirectActor runs were
+100% self-deterministic across repeated cycles (`repeat=True`) and verified **80/80**
+51.51 MB pinned GDN snapshots. W8A8 and W8A16 can produce different outputs.
 
 The shared worker peaked at **13.87 GiB** and passed **140/140** SHA-256 checks.
 In the live `1+2` fleet, two robots shared one Actor GPU and one Thinker.
@@ -160,7 +162,7 @@ All **14/14** snapshots (721.16 MB) matched with no cross-robot contamination.
 | FP8 file transfer in closed-loop simulation | 302.1 ms | — | — |
 | 2-GPU GDN transfer P50, 51.51 MB (file → pinned ring) | 234.1–234.8 ms | 1.66–1.71 ms | **137×–141×** |
 | 1-GPU GDN copy between resident slots | — | 0.042 ms | — |
-| Standalone DirectActor P50 (NVFP4, TemporalRepeat) | — | 71.46 ms (W8A16) / 62.75 ms (W8A8) | — |
+| Standalone DirectActor P50 (NVFP4, TemporalRepeat) | — | **70.51 ms** (W8A16) / **57.07 ms** (W8A8) | — |
 | FP8 Actor P95 (1-GPU SGLang ablation, TemporalRepeat disabled) | 209.66 ms (4.72 Hz) | 131.07 ms (7.23 Hz) | 1.60× |
 | NVFP4 Actor P95 (1-GPU SGLang ablation, TemporalRepeat disabled) | 141.24 ms | 119.45 ms | 1.18× |
 | FP8 / NVFP4 Thinker P50 (32 tokens, DFlash2) | 198.9 / 153.2 ms | 181.7 / 125.6 ms | 1.09× / 1.22× |

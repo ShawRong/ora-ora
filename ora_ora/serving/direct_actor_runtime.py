@@ -240,6 +240,143 @@ class _DualProjection:
         return pad(result, (0, 0, 0, _PREFILL_BUCKET - _LIVE_ROWS))
 
 
+class _W8A8Prefill:
+    # Single-pass strict W8A8 FP8-FP16-acc prefill with periodic K-tile FP32 promotion.
+    def __init__(self, device):
+        from ora_ora.kernels import w8a8_prefill_fp16acc_sm120 as mod
+
+        self.mod = mod
+        self.mod.preallocate_buffers(max_m=_PREFILL_BUCKET, k=4096, device=device)
+
+    def apply(self, layer, x, bias=None):
+        if bias is not None or x.shape != (_PREFILL_BUCKET, 4096):
+            raise ValueError("Unexpected W8A8 prefill bucket")
+        return self.mod.w8a8_prefill_linear_fp16acc(x, layer.weight, layer.row_scale.view(-1))
+
+
+def _install_sm120_decode_kernels(resources: ExitStack) -> dict[str, bool]:
+    """Wire SM120 strict-WxAx decode kernels (W4A4 M=1..8 and W8A16 single+dual) with safe fallback."""
+    status = {"w4a4_decode": False, "w8a16_decode": False}
+    if os.environ.get("ORA_OPT_KERNELS", "1").strip().lower() not in ("1", "true", "yes", "on"):
+        return status
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        return status
+
+    # 1. Strict W4A4 NVFP4 small-M decode (M=1..8) across all 64 MLP projections
+    try:
+        from ora_ora.kernels import w4a4_decode_sm120 as w4a4_mod
+        import sglang.kernels.ops.gemm as sgl_gemm
+        import sglang.srt.layers.quantization.modelopt_quant as moq
+
+        w4a4_mod.preallocate_scratch(0)
+
+        def _try_w4a4(input_t, weight, input_sf, weight_sf, alpha, out_dtype, out_features):
+            if (
+                input_t.is_cuda and input_t.ndim == 2 and input_t.dtype == torch.uint8
+                and input_sf is not None and out_dtype == torch.bfloat16
+                and 1 <= int(input_t.shape[0]) <= 8
+                and weight.dtype == torch.uint8 and weight.stride() == (1, int(input_t.shape[1]))
+                and weight_sf.stride() == (1, int(input_t.shape[1]) * 2 // 16)
+                and int(out_features) >= 128 and (int(out_features) % 128) == 0
+            ):
+                m = int(input_t.shape[0])
+                k = int(input_t.shape[1]) * 2
+                if (m == 1 and k >= 64 and k % 64 == 0) or (2 <= m <= 8 and k >= 256 and k % 256 == 0):
+                    return w4a4_mod.w4a4_decode_mm_fp4_sm120(
+                        input_t, weight, input_sf, weight_sf, alpha, b_is_transposed=True
+                    )
+            return None
+
+        orig_try_qwen3x = getattr(sgl_gemm, "try_qwen3x_nvfp4_gemm", None)
+        if orig_try_qwen3x is not None:
+            def _hooked_try_qwen3x(input_t, weight, input_sf, weight_sf, alpha, out_dtype, out_features):
+                res = _try_w4a4(input_t, weight, input_sf, weight_sf, alpha, out_dtype, out_features)
+                return res if res is not None else orig_try_qwen3x(
+                    input_t, weight, input_sf, weight_sf, alpha, out_dtype, out_features
+                )
+
+            resources.callback(setattr, sgl_gemm, "try_qwen3x_nvfp4_gemm", orig_try_qwen3x)
+            sgl_gemm.try_qwen3x_nvfp4_gemm = _hooked_try_qwen3x
+
+        orig_fp4_gemm = getattr(moq, "fp4_gemm", None)
+        if orig_fp4_gemm is not None:
+            def _hooked_fp4_gemm(input_t, weight, input_sf, weight_sf, alpha, out_dtype, out_features, quant_mode="w4a4"):
+                if quant_mode == "w4a4":
+                    res = _try_w4a4(input_t, weight, input_sf, weight_sf, alpha, out_dtype, out_features)
+                    if res is not None:
+                        return res
+                return orig_fp4_gemm(input_t, weight, input_sf, weight_sf, alpha, out_dtype, out_features, quant_mode)
+
+            resources.callback(setattr, moq, "fp4_gemm", orig_fp4_gemm)
+            moq.fp4_gemm = _hooked_fp4_gemm
+        status["w4a4_decode"] = True
+    except Exception:
+        pass
+
+    # 2. Strict W8A16 FP8 decode (M=1..8) single + fused dual_qkvz_ba projections
+    try:
+        from ora_ora.kernels import w8a16_decode_sm120 as w8a16_mod
+        import ora_sglang_mixed.models as mixed_models
+        import sglang.srt.models.qwen3_5 as q35
+
+        w8a16_mod.get_ext()
+
+        orig_gdn_in_proj = getattr(q35.Qwen3_5GatedDeltaNet, "_forward_input_proj", None)
+        if orig_gdn_in_proj is not None:
+            def _hooked_gdn_in_proj(self, hidden_states):
+                if (
+                    isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.ndim == 2
+                    and 1 <= int(hidden_states.shape[0]) <= 8
+                    and hasattr(self.in_proj_qkvz, "row_scale")
+                    and hasattr(self.in_proj_ba, "row_scale")
+                    and self.in_proj_qkvz.weight.dtype == torch.float8_e4m3fn
+                    and self.in_proj_ba.weight.dtype == torch.float8_e4m3fn
+                ):
+                    return w8a16_mod.w8a16_dual_proj_sm120(
+                        hidden_states,
+                        self.in_proj_qkvz.weight,
+                        self.in_proj_qkvz.row_scale.view(-1),
+                        self.in_proj_ba.weight,
+                        self.in_proj_ba.row_scale.view(-1),
+                    )
+                return orig_gdn_in_proj(self, hidden_states)
+
+            resources.callback(setattr, q35.Qwen3_5GatedDeltaNet, "_forward_input_proj", orig_gdn_in_proj)
+            q35.Qwen3_5GatedDeltaNet._forward_input_proj = _hooked_gdn_in_proj
+
+        def _wrap_w8a16_apply(orig_fn):
+            def _hooked_apply(self, layer, x, bias=None):
+                if (
+                    bias is None
+                    and x.dtype == torch.bfloat16
+                    and layer.weight.dtype == torch.float8_e4m3fn
+                    and hasattr(layer, "row_scale")
+                ):
+                    x2d = x.reshape(-1, x.shape[-1])
+                    if 1 <= int(x2d.shape[0]) <= 8:
+                        out = w8a16_mod.w8a16_decode_sm120(x2d, layer.weight, layer.row_scale.view(-1))
+                        return out.reshape(*x.shape[:-1], int(layer.weight.shape[0]))
+                return orig_fn(self, layer, x, bias=bias)
+            return _hooked_apply
+
+        orig_target_apply = mixed_models.TargetRowMethod.apply
+        resources.callback(setattr, mixed_models.TargetRowMethod, "apply", orig_target_apply)
+        mixed_models.TargetRowMethod.apply = _wrap_w8a16_apply(orig_target_apply)
+
+        orig_rowproj_apply = _RowProjection.apply
+        resources.callback(setattr, _RowProjection, "apply", orig_rowproj_apply)
+        _RowProjection.apply = _wrap_w8a16_apply(orig_rowproj_apply)
+        status["w8a16_decode"] = True
+    except Exception:
+        pass
+
+    return status
+
+
 @cache
 def _shared_rows():
     import triton
@@ -709,6 +846,12 @@ class _FixedAction:
             packed = flashinfer.__version__ == "0.7.2"
             if packed:
                 self.packed = _PackedPrefill(torch, runner.device)
+            w8a8_prefill = None
+            if runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill:
+                try:
+                    w8a8_prefill = _W8A8Prefill(runner.device)
+                except Exception:
+                    w8a8_prefill = None
             for module in model.model.modules():
                 method = getattr(module, "quant_method", None)
                 kind = type(method).__name__
@@ -718,6 +861,8 @@ class _FixedAction:
                     projection = self.packed
                 elif kind == "TargetRowMethod" and runner.config.fp8_fp16acc_prefill:
                     projection = _DualProjection()
+                elif kind == "TargetRowMethod" and w8a8_prefill is not None:
+                    projection = w8a8_prefill
                 elif (kind == "TargetRowMethod" and not runner.config.w8a8
                       and module.weight.shape == (64, 4096)):
                     projection = _NarrowPrefill()
@@ -905,6 +1050,7 @@ class DirectActorRunner:
                 and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph")
                 and int(torch.version.cuda.split(".")[0]) >= 13):
             self._can_capture = _install_fusions(self.model_runner.model, self._resources)
+        self._sm120_decode_kernels = _install_sm120_decode_kernels(self._resources)
         self.worker.init_cuda_graphs()
         if getattr(self.model_runner.token_to_kv_pool, "post_capture_active", False):
             self.model_runner.post_capture_resize_kv_pool()

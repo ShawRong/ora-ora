@@ -81,7 +81,7 @@
 
     <rect x="636" y="156" width="436" height="52" rx="10" fill="#0F172A" fill-opacity="0.92" stroke="#38BDF8" stroke-width="1.8"/>
     <text x="656" y="177" font-size="11" font-weight="700" letter-spacing="1.2" fill="#7DD3FC">ORA-ORA · DIRECTACTOR · SHARED 1+1 · FLEET</text>
-    <text x="656" y="198" font-size="15" font-weight="800" fill="#4ADE80">15.94 Hz Actor · 10.58 Hz shared · 7.13 Hz fleet</text>
+    <text x="656" y="198" font-size="15" font-weight="800" fill="#4ADE80">17.52 Hz Actor · 10.58 Hz shared · 7.13 Hz fleet</text>
   </g>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
@@ -91,6 +91,6 @@
 
     <rect x="604" y="232" width="420" height="54" rx="12" fill="url(#omgPill)" stroke="#FDE047" stroke-width="1.8"/>
     <text x="624" y="254" font-size="14" font-weight="900" fill="#FEF08A">--profile oh-my-gah ⚡</text>
-    <text x="624" y="274" font-size="12" fill="#FFF7ED">W8A8 · 62.75 ms Actor P50 · 25/30 by 60 s</text>
+    <text x="624" y="274" font-size="12" fill="#FFF7ED">W8A8 · 57.07 ms Actor P50 · 25/30 by 60 s</text>
   </g>
 </svg>
