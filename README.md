@@ -15,25 +15,30 @@
 
 # Ora-Ora
 
-**Ora-Ora** is a disaggregated Thinker–Actor serving engine for hybrid recurrent reasoning-and-action models (such as Amazon FAR's `Ora-FP8` and `Ora-NVFP4`). Instead of freezing robot control during long reasoning chains, Ora-Ora decouples asynchronous **Slow-Thinker** planning from continuous **Fast-Actor** control—designed to scale across flexible topologies from `1+1` pairs to multi-Actor `1+N` fleets.
+**Ora-Ora** serves Amazon FAR’s `Ora-FP8` and `Ora-NVFP4` reasoning-and-action models.
+The Actor keeps sending actions while the Thinker plans the next step. One Thinker
+can serve a single Actor or coordinate multiple robots with separate session state.
 
-**Why fast-forward recurrent state instead of passing text alone?** Passing only text leaves the Thinker blind to the Actor's live recurrent dynamics, dropping 60 s closed-loop task success to **9/30 (30.0%)**. Because every prior plan is already injected into the Actor, the Actor's live 24-layer Gated DeltaNet (GDN) state (`51.51 MB`) is a strict causal superset of the Thinker's prior state; copying that snapshot into the Thinker before each replan—without pausing control—restores task success to **23/30 (76.7%)** while increasing ≤30 s fast completions from **9/30** (unoptimized `Ora-FP8` with file transfer) to **14/30–15/30**.
+**Why share recurrent state?** In closed-loop simulation, the text-only FP8 baseline
+completed **9/30** episodes by 60 s. Sending the Actor’s live Gated DeltaNet (GDN)
+state to the Thinker before replanning raised that result to **23/30** with file transfer.
+With shared-memory transfer, FP8 and lossless NVFP4 completed **14/30** and **15/30**
+episodes by 30 s. The NVFP4 preview completed **25/30** by 60 s.
 
-> **Paper & Technical Blog (In Progress):** An accompanying technical blog post and research paper detailing the GDN state-synchronization ablation, disaggregated serving architecture, and GPU kernel stack are currently in preparation.
+> A paper and technical blog post covering the state-transfer experiments, serving architecture and GPU kernels are in preparation.
 
 ![Ora-Ora serving profiles and measured action rates](docs/assets/ora_ora_slogan.svg)
 
-**New in v0.3.0** · DirectActor reached **62.75 ms P50** on RTX 5090. A shared-weight
+**v0.3.0** · Standalone DirectActor reached **62.75 ms P50** with W8A8 on RTX 5090. A shared-weight
 Thinker–Actor pair ran on one 32 GB card, and a single Thinker served two robots with
 isolated state. [See the measurements and verification counts](docs/RESULTS.md).
 
 ## Key Contributions
 
-- **Asynchronous Disaggregated Thinker–Actor Architecture.** Decouples slow long-horizon reasoning (**Slow-Thinker**) from high-frequency control (**Fast-Actor**), eliminating mid-episode thinking stalls while unlocking per-role precision (e.g., `Ora-NVFP4` Actor + `Ora-FP8` Thinker), per-role speculation, and flexible `1+1 → 1+N` scaling.
-- **Causal `O(1)` GDN State Synchronization & Bounded-Wait Coordination.** Copies the Actor's live 24-layer GDN state (`51.51 MB`, constant `O(1)` in context length) into the Thinker before each replan—restoring closed-loop task success from **9/30** (text-only) to **23/30**—while the [coordinator](docs/ARCHITECTURE.md) bounds Actor waiting and validates late plans.
-- **Dual-role speculation.** The Thinker uses `Ora-DFlash2` for text. The Actor can verify five proposed action tokens in one `M=5` pass with exact GDN rollback. Since v0.2.0, the preview includes the zero-weight `TemporalRepeat` drafter.
-- **Pipelined `Pinned-SHM` State Ring (`137×–141×` Live).** A 4-chunk host-pinned shared-memory ring overlaps D2H and H2D DMA transfers across GPUs without requiring NVLink/P2P, cutting live `51.51 MB` snapshot transfer from `234.1–234.8 ms` to **`1.66–1.71 ms`** (`0.24 ms` Actor stall; `1.44 ms` / `154×` in standalone two-process ring microbenchmarks).
-- **Graph-Verified SM120 Kernel Dispatch & GPU Vision/Action Decoding.** Static shape- and precision-specific dispatch (`Split-K W8A16` + graph-only `cute-dsl`), FA4 Vision CUDA Graph, in-process GPU FP32 CUDA-Graph FSQ decoding (`0.237 ms` vs. CPU multiprocessing), and a 4,102-row FSQ sub-vocabulary action head.
+- **Asynchronous planning.** The [coordinator](docs/ARCHITECTURE.md) bounds how long the Actor waits and checks late plans before applying them. Each role can use its own precision.
+- **Fixed-size state transfer.** The Actor sends 51.51 MB across 24 GDN layers regardless of context length. A four-chunk pinned shared-memory ring overlaps transfers between GPUs without requiring NVLink or peer access. Live transfers took **1.66–1.71 ms** with about **0.24 ms** of Actor stall. A separate two-process ring microbenchmark measured 1.44 ms (154×).
+- **Speculative decoding.** The SGLang Thinker uses Ora-DFlash2 for text. Action-only Actors default to zero-weight `TemporalRepeat`, which proposes tokens from the previous action for target verification. DirectActor supports exact GDN rollback.
+- **SM120 kernels.** Ora-Ora selects kernels by shape and precision, including Split-K W8A16 and graph-only `cute-dsl`. It uses CUDA Graphs for FA4 vision and FP32 FSQ decoding (0.237 ms) and limits the action head to a 4,102-row vocabulary.
 
 ## Quickstart
 
@@ -46,17 +51,22 @@ ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml --dry-run
 ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml --dry-run
 ```
 
-| Serving profile | Prefill | Actor speculation |
+| Serving profile | Prefill | Action-only drafting |
 |---|---|---|
-| `ordinary` (default) | W8A16 with official FP8 or NVFP4 weights | Disabled |
-| `oh-my-gah` (preview) | W8A8, which may change outputs | Off unless explicitly enabled |
+| `ordinary` (default) | W8A16 with official FP8 or NVFP4 weights | Zero-weight TemporalRepeat enabled by default |
+| `oh-my-gah` (preview) | W8A8, which may change outputs | Zero-weight TemporalRepeat enabled by default |
 
 Each dry run prints JSON to stdout and sends notices to stderr. The serving profile
 selects runtime settings. The YAML `profile` identifies the deployment topology.
 
+SGLang uses the matching official DFlash2 checkpoint to verify proposals.
+TemporalRepeat needs no separate learned drafter. Use `--no-temporal-repeat` or set
+`actor.mtp_drafter.enabled` to `false` in YAML to disable Actor drafting.
+Learned Actor drafters require SGLang, `--profile oh-my-gah` and `--mtp-drafter PATH`.
+
 For live serving, follow the [installation guide](docs/INSTALLATION.md) to set up
 upstream Ora, export `ORA_REPO_DIR` and download the matching checkpoints.
-The overlay is reversible.
+After stopping the servers, follow the [overlay removal steps](docs/INSTALLATION.md#restore-upstream-ora).
 
 ```bash
 ora-ora install-overlay --ora-root "$ORA_REPO_DIR"
@@ -67,8 +77,8 @@ ora-ora serve --config configs/pair_2gpu_nvfp4.yaml
 
 ### DirectActor preview
 
-Both of these NVFP4 configs enable zero-weight `TemporalRepeat`. The [single-GPU Actor](configs/single_gpu_actor_oh_my_gah_nvfp4.yaml)
-uses DirectActor by default. The [two-GPU pair](configs/pair_2gpu_oh_my_gah_nvfp4.yaml) defaults to SGLang.
+Both profiles default to TemporalRepeat for action-only Actors. The [single-GPU preview](configs/single_gpu_actor_oh_my_gah_nvfp4.yaml)
+uses DirectActor by default. The [two-GPU preview](configs/pair_2gpu_oh_my_gah_nvfp4.yaml) defaults to SGLang.
 Use `--actor-runner direct_actor` for one action-only client with a separate SGLang Thinker.
 Run one command at a time after setup, or append `--dry-run` to inspect the plan.
 
@@ -80,9 +90,7 @@ ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yam
 Add `--no-fast-w8a8-prefill` for W8A16 prefill. Other preview kernels remain enabled.
 For real robots, start with lossless `--profile ordinary` and validate preview settings in simulation.
 
-After stopping the servers, restore Ora with `ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --uninstall`.
-
-### Shared weights and robot fleets (v0.3.0)
+### Shared weights and robot fleets
 
 ```bash
 ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
@@ -104,77 +112,90 @@ ora-ora serve --profile ordinary --config configs/fleet_1plus2_nvfp4.yaml --dry-
 In a two-process pair, the roles expose separate WebSocket endpoints. The [coordinator](docs/ARCHITECTURE.md)
 limits how long the Actor waits and checks late plans before applying them.
 The shared-memory ring transfers 51.51 MB per snapshot, even for long contexts.
-Use `--transport auto` to select the `pinned_shm` ring or `--transport ogdn1_file`
-to exchange snapshots through files in a shared directory.
+For SGLang pairs, use `--transport auto` to select the `pinned_shm` ring or `--transport ogdn1_file`
+to exchange snapshots through files in a shared directory. Live DirectActor pairs and fleets require `pinned_shm`.
 FP8 and NVFP4 use the same state layout, so the [mixed configuration](configs/pair_2gpu_mixed_nvfp4_fp8.yaml)
 can run the Actor in NVFP4 and the Thinker in FP8.
 
-Single-GPU deployments are also first-class:
-- **1× GPU Fast-Actor acceleration**: **1.60×** faster on `Ora-FP8` (`209.7 → 131.1 ms` P95) and **1.18×** faster on lossless `Ora-NVFP4` (`141.2 → 119.5 ms` P95; up to **1.35×–1.52×** with `TemporalRepeat`), via [configs/single_gpu_actor_nvfp4.yaml](configs/single_gpu_actor_nvfp4.yaml).
-- **1× GPU Unified Monolithic**: **1.08×** higher effective rate (`3.87 → 4.19 Hz`, `-18.5 ms` P95 per action turn on `Ora-FP8`), with an experimental NVFP4 config at [configs/single_gpu_full_nvfp4.yaml](configs/single_gpu_full_nvfp4.yaml).
+### Single-GPU deployments
+
+- **Actor only.** Use the [standard NVFP4 configuration](configs/single_gpu_actor_nvfp4.yaml) for SGLang or the [DirectActor preview](configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) for a single action session. See the component ablations and DirectActor latency below.
+- **Unified serving.** The optimized FP8 baseline reached 4.19 Hz versus 3.87 Hz. The [experimental unified NVFP4 run](configs/single_gpu_full_nvfp4.yaml) stopped with a WebSocket error.
 - The experimental [two-process `1+1` pair](configs/pair_1gpu_colocated_nvfp4.yaml)
   ran out of memory on a 32 GB RTX 5090. Use the [shared worker](configs/single_gpu_shared_1plus1_nvfp4.yaml)
   to keep one copy of the weights on that card.
 
 ## RTX 5090 benchmarks
 
-All measurements were collected on RTX 5090 (`sm_120a`, CUDA 13.0); see [docs/RESULTS.md](docs/RESULTS.md) for full breakdowns and version history.
+These measurements used RTX 5090 GPUs (`sm_120a`, CUDA 13.0). See [docs/RESULTS.md](docs/RESULTS.md)
+for workload definitions, component ablations and verification counts.
 
 ### Serving latency
 
-| Deployment | Action P50 / P95 | **Max Gap** | **Mid-Episode Think Stall** | Live GDN | **Rate (Hz)** |
-| :--- | :---: | ---: | ---: | ---: | ---: |
-| 1-GPU unified (`Ora-FP8`, baseline) | 206.4 / 215.6 ms | 1,095.7 ms | 3,787.8 ms | N/A | **3.87 Hz** |
-| **Ora-Ora `1+1` SGLang** (`NVFP4 / FP8` mixed) | **116.9 / 118.4 ms** | **~119 ms** | **0.0 ms** | **1.66 ms** | **7.90 Hz** (`2.04×`) |
-| **Ora-Ora 1-GPU Shared-Weight `1+1`** (`13.87 GiB`) | **77.8 / 110.6 ms** | **137.8 ms** (`-87.4%`) | Interleaved | **0.042 ms** (D2D) | **10.58 Hz** (`2.73×`) |
-| **Ora-Ora DirectActor** (`NVFP4`, lossless `W8A16`) | **71.5 / 73.5 ms** | — | **0.0 ms** (`1+1`) | **1.7 ms** (ring) | **13.99 Hz** (`2.93×` vs FP8) |
-| **Ora-Ora DirectActor** (`NVFP4`, `--profile oh-my-gah`) | **62.8 / 64.9 ms** | **84.7 ms** (`1+1`) | **0.0 ms** (`1+1`) | **1.7 ms** (ring) | **15.94 Hz** (`3.34×` vs FP8) |
+| Deployment | Action P50 / P95 | Max gap | Mid-episode think stall | Live GDN | Rate |
+|---|---:|---:|---:|---:|---:|
+| 1-GPU unified FP8 baseline | 206.4 / 215.6 ms | 1,095.7 ms | 3,787.8 ms | — | 3.87 Hz |
+| 2-GPU SGLang `1+1` (NVFP4 / FP8) | 116.9 / 118.4 ms | ~119 ms | 0.0 ms | 1.66 ms | 7.90 Hz |
+| 1-GPU shared-weight `1+1` (NVFP4) | 77.8 / 110.6 ms | 137.8 ms | Interleaved | 0.042 ms (D2D) | 10.58 Hz |
+| Standalone DirectActor (NVFP4, W8A16) | **71.46 / 73.48 ms** | — | — | — | **13.99 Hz** |
+| Standalone DirectActor (NVFP4, W8A8) | **62.75 / 64.87 ms** | — | — | — | **15.94 Hz** |
 
-- **Bit-exact DirectActor parity**: Both DirectActor modes match **400/400 tokens**, **80/80 FP32 actions** (`cos = 1.0`), and **80/80 GDN snapshots** (`51.51 MB` byte-for-byte) while cutting stream synchronizations from `9.5 → 1` per turn.
-- **Single-GPU & `1+N` fleet isolation**: Shared-weight `1+1` fits on one 32 GB GPU (`13.87 GiB`, `140/140` SHA-256 checks clean); live `1+2` fleet serving (`spell_bair` + `spell_cat` sharing one Thinker) verified **14/14 byte-exact snapshots** (`721.16 MB`) with `0.0 ms` think stall and zero cross-robot bleed.
+The first three rates include planning. GPU count and planning frequency vary across runs.
+Standalone DirectActor rates cover actions alone.
+Both DirectActor runs used `--profile oh-my-gah`. The reference replay matched
+**400/400 action tokens**, **80/80 FP32 actions** (cosine similarity 1.0) and
+**80/80 GDN snapshots** byte for byte. W8A8 and W8A16 can produce different outputs.
 
-### Component & kernel speedups
+The shared worker peaked at **13.87 GiB** and passed **140/140** SHA-256 checks.
+In the live `1+2` fleet, two robots shared one Actor GPU and one Thinker.
+They reached **7.13 Hz aggregate** with 0.0 ms mid-episode think stall per robot.
+All **14/14** snapshots (721.16 MB) matched with no cross-robot contamination.
 
-![Actor and Thinker latency before and after optimization](docs/assets/sm120_profile_and_kernels.svg)
+### Component and kernel measurements
 
-| Subsystem | Baseline | **Optimized** | **Speedup** |
-| :--- | ---: | ---: | ---: |
-| **`O(1)` GDN State Sync** (`51.51 MB`, `100%` match) | 234.1–234.8 ms | **1.66–1.71 ms** (2-GPU) / **0.042 ms** (1-GPU D2D) | **137×–141×** / **5,500×** |
-| **Fast-Actor `Ora-NVFP4` DirectActor** (`TemporalRepeat`) | 137.68 ms P50 | **71.46 ms** *(W8A16)* / **62.75 ms** *(W8A8)* | **1.93× / 2.19×** |
-| **Fast-Actor `Ora-FP8`** (1-GPU SGLang, P95) | 209.66 ms (`4.72 Hz`) | **131.07 ms (`7.23 Hz`)** | **1.60×** (`-78.6 ms`) |
-| **Packaged SM120 Kernels** (`ora_ora/kernels/`, 0 `memcheck` errors) | 18.81 ms ViT / 20.3 ms mixed | **12.75 ms** FP8 ViT · **−1.71 ms** Fused Norm+NVFP4 (`117/117` exact) · **12.67 ms** Dual-Pass FP8 (`2.2×–4.6×` @ `M=16..128`) · **11.57 ms** 3-Term NVFP4 | **1.48×–4.62×** |
-| **Slow-Thinker `Ora-FP8` / `Ora-NVFP4`** (`DFlash2`, P50) | 198.9 / 153.2 ms | **181.7 / 125.6 ms** | **1.09× / 1.22×** |
+![SGLang Actor P95 without speculation and 32-token Thinker P50](docs/assets/sm120_profile_and_kernels.svg)
+
+| Component | Baseline | Optimized | Speedup |
+|---|---:|---:|---:|
+| FP8 file transfer in closed-loop simulation | 302.1 ms | — | — |
+| 2-GPU GDN transfer P50, 51.51 MB (file → pinned ring) | 234.1–234.8 ms | 1.66–1.71 ms | **137×–141×** |
+| 1-GPU GDN copy between resident slots | — | 0.042 ms | — |
+| Standalone DirectActor P50 (NVFP4, TemporalRepeat) | — | 71.46 ms (W8A16) / 62.75 ms (W8A8) | — |
+| FP8 Actor P95 (1-GPU SGLang ablation, TemporalRepeat disabled) | 209.66 ms (4.72 Hz) | 131.07 ms (7.23 Hz) | 1.60× |
+| NVFP4 Actor P95 (1-GPU SGLang ablation, TemporalRepeat disabled) | 141.24 ms | 119.45 ms | 1.18× |
+| FP8 / NVFP4 Thinker P50 (32 tokens, DFlash2) | 198.9 / 153.2 ms | 181.7 / 125.6 ms | 1.09× / 1.22× |
+| Hybrid FP8 ViT (86/86 frames) | 18.81 ms | 12.75 ms | 1.48× |
+
+Fused normalization and NVFP4 quantization saved 1.71 ms per turn with 117/117 bit-exact checks.
+At `M=917`, dual-pass FP8 took 12.67 ms and three-term NVFP4 took 11.57 ms.
+The dual-pass FP8 speedup of 2.20×–4.62× applies to `M=16..128`.
+See the [kernel verification results](docs/RESULTS.md#packaged-sm120-kernels).
 
 ### Closed-loop simulation
 
-Real-time `abc-sim` across **6 multi-step manipulation tasks × 5 matched seeds** (`spell_abc`, `spell_cat`, `spell_bair`, `count_three_into_opaque_box`, `reasoning_pnp_equation_completion`, `reasoning_pnp_maximize_number`; 60 s horizon). Median TTS covers succeeding episodes; empty-think rates count executed Thinker calls.
+Each system ran six `abc-sim` tasks with five matched seeds per task and a 60 s limit.
+The tasks were `spell_abc`, `spell_cat`, `spell_bair`, `count_three_into_opaque_box`,
+`reasoning_pnp_equation_completion` and `reasoning_pnp_maximize_number`.
+Medians include successful episodes only. Empty-plan rates count executed Thinker calls.
 
-![Task completions by 30 and 60 seconds](docs/assets/gdn_ablation_120ep.svg)
+![Task completions by 60 and 30 seconds for five systems](docs/assets/gdn_ablation_150ep.svg)
 
-| System (`n = 30` matched task-seeds) | Overall SR (`≤60 s`) | **Fast SR (`≤30 s`)** | Median TTS | Empty-Think | Live GDN |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `Ora-FP8` baseline (text only, no GDN sync) | 9 / 30 (30.0%) | 4 / 30 (13.3%) | 40.74 s | 26.85% | — |
-| `Ora-FP8` baseline (file GDN sync) | 23 / 30 (76.7%) | 9 / 30 (30.0%) | 32.47 s | 0.54% | 302.1 ms |
-| **Ora-Ora** (`--profile ordinary`, lossless `Ora-NVFP4`) | 23 / 30 (76.7%) | **15 / 30 (50.0%)** | **27.56 s** | 0.51% | 1.71 ms (`98.8%`) |
-| **Ora-Ora** (`--profile oh-my-gah`, `Ora-NVFP4`) | **25 / 30 (83.3%)** | 13 / 30 (43.3%) | 29.75 s | **0.00%** (`0/186`) | **156/156 (`100%`)** |
-
-## Roadmap
-
-| Release | Status | Key Milestones |
-| :--- | :---: | :--- |
-| **`v0.1.0`** (`--profile ordinary`) | ✅ **Shipped** | 2× RTX 5090 `1+1` disaggregated serving, `O(1)` `1.7 ms` `Pinned-SHM` GDN ring, SM120 static kernel dispatch, FA4 Vision CUDA Graph, GPU FSQ decode, reversible `ora-ora install-overlay`, 30-ep closed-loop verification (`Ora-FP8 23/30`, `Ora-NVFP4 23/30`), and `--profile oh-my-gah` preview entry point. |
-| **Paper & Technical Blog** | 📝 **In Progress** | Technical blog post and research paper covering GDN state-synchronization ablations, disaggregated Thinker–Actor serving, and GPU kernel design. |
-| **`v0.2.0`** (`--profile oh-my-gah`) | ✅ **Shipped** | DirectActor, LazySuffix, zero-weight TemporalRepeat, SM120 vision, fused normalization and low-precision kernels, and 30-episode NVFP4 closed-loop evaluation. |
-| **`v0.3.0`** | ✅ **Shipped** | Sub-63 ms DirectActor P50 with bit-exact replay, shared-weight `1+1` on one 32 GB GPU, and `1+N` scheduling verified with two robots. |
+| System | By 60 s | By 30 s | Median time to success | Empty plans | Live GDN imports |
+|---|---:|---:|---:|---:|---:|
+| FP8 baseline, text only | 9/30 (30.0%) | 4/30 (13.3%) | 40.74 s | 26.85% | — |
+| FP8 baseline, file transfer | 23/30 (76.7%) | 9/30 (30.0%) | 32.47 s | 0.54% | — |
+| FP8, shared memory | 23/30 (76.7%) | 14/30 (46.7%) | 29.57 s | 0.00% | 164/164 |
+| NVFP4, `ordinary` | 23/30 (76.7%) | **15/30 (50.0%)** | **27.56 s** | 0.51% | 167/169 (98.8%) |
+| NVFP4, `oh-my-gah` | **25/30 (83.3%)** | 13/30 (43.3%) | 29.75 s | 0.00% (0/186) | 156/156 (100%) |
 
 ## Call for Contributions
 
-We welcome contributions from the robotics, embodied AI, and GPU systems communities—see [CONTRIBUTING.md](CONTRIBUTING.md) and jump into any of these areas:
+See [CONTRIBUTING.md](CONTRIBUTING.md) for testing and submission guidelines.
 
-- **Multi-Architecture Kernel Profiles**: Add verified static dispatch tables (`dispatch_<arch>.json`) for **Hopper (`sm_90`)**, **Ada (`sm_89`)**, and **Blackwell Datacenter (`sm_100` / B200)**.
-- **`1+N` Fleet Scheduling & Embodiment Adapters**: Multi-Actor routing, batched Thinker load balancing, and real-robot embodiment connectors (YAM, ALOHA, Franka, LeRobot, etc.).
-- **Heterogeneous Actor/Thinker Runtimes**: Benchmark additional single-process Fast-Actor runners with batched SGLang Slow-Thinkers over the framework-agnostic `51.51 MB` GDN state ring.
-- **Custom Embodiment MTP Drafters**: Open distillation recipes and OOD acceptance benchmarks for community robot datasets.
+- **Kernel profiles.** Add verified static dispatch tables (`dispatch_<arch>.json`) for Hopper (`sm_90`), Ada (`sm_89`) and Blackwell Datacenter (`sm_100` / B200).
+- **Fleet scaling and embodiment adapters.** Extend `MultiActorHub` with larger fleets, batched Thinker scheduling and real-robot connectors.
+- **Heterogeneous runtimes.** Benchmark additional single-process Actors with batched SGLang Thinkers over the GDN state ring.
+- **Learned action drafters.** Contribute distillation recipes and out-of-distribution acceptance benchmarks for community robot datasets.
 
 ## Documentation
 

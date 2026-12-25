@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 from ora_ora import cli
 from ora_ora.config import load_deployment_config, load_raw_yaml
 from ora_ora.coordinator import MultiActorHub
+from ora_ora.serving import mtp_action_drafter as mtp
 from ora_ora.serving.single_gpu_dual_role import DualRoleConfig
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
@@ -31,6 +32,7 @@ class TestDeploymentPlans(unittest.TestCase):
     def test_shared_runtime_parity(self):
         plan = self.plan(SHARED, "oh-my-gah")
         worker = DualRoleConfig.from_yaml(SHARED)
+        self.assertTrue(worker.actor_config().temporal_repeat)
         self.assertEqual(DualRoleConfig(**plan["shared_worker"]), worker)
         self.assertEqual(plan["gpu_topology"]["required_gpus"], 1)
         self.assertEqual(plan["gdn_bridge"]["transport"], "d2d")
@@ -44,6 +46,8 @@ class TestDeploymentPlans(unittest.TestCase):
             self.plan(SHARED)
         with self.assertRaisesRegex(ValueError, "W8A8"):
             self.plan(SHARED, "oh-my-gah", "--no-fast-w8a8-prefill")
+        with self.assertRaisesRegex(ValueError, "no separate server overrides"):
+            self.plan(SHARED, "oh-my-gah", "--no-temporal-repeat")
         with redirect_stderr(StringIO()), patch.object(cli.subprocess, "Popen") as launch:
             self.assertEqual(cli.main(["serve", "--profile", "oh-my-gah", "--config", str(SHARED)]), 2)
             launch.assert_not_called()
@@ -59,6 +63,19 @@ class TestDeploymentPlans(unittest.TestCase):
             self.assertEqual(plan["thinker"]["max_text_tokens"], 96)
             self.assertEqual([plan[role]["gpu_id"] for role in ("actor", "thinker")], [1, 6])
             self.assertEqual(plan["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "0" if profile == "ordinary" else "1")
+            self.assertTrue(plan["actor"]["mtp_enabled"])
+            self.assertEqual(plan["actor"]["env"]["ORA_MTP_DRAFTER_CKPT"], "temporal_repeat")
+            self.assertNotIn("DFLASH_ACTION_SKIP", plan["thinker"]["env"])
+
+    def test_fleet_drafts_are_private_to_each_robot(self):
+        first, second = self.plan(FLEET)["fleet"]["robots"]
+        self.addCleanup(mtp.reset_session)
+        mtp._record_prev_fsq(first, [1] * 5)
+        mtp._record_prev_fsq(second, [2] * 5)
+        self.assertEqual(mtp.repeat_slots(first), [mtp.FSQ_BASE + 1] * 5)
+        mtp.reset_session(first)
+        self.assertEqual(mtp.repeat_slots(first), [-1] * 5)
+        self.assertEqual(mtp.repeat_slots(second), [mtp.FSQ_BASE + 2] * 5)
 
     def test_invalid_topologies(self):
         for path, section, key, value in (

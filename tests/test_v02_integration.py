@@ -33,15 +33,29 @@ def dry_run(*args):
 
 
 class TestLaunch(unittest.TestCase):
-    def test_ordinary_is_unchanged(self):
-        with patch.dict(os.environ, {**dict.fromkeys(FLAGS, "1"), "ORA_MTP_DRAFTER_CKPT": "temporal_repeat"}):
-            plan = dry_run("--config", str(CONFIGS / "pair_2gpu_nvfp4.yaml"))
+    def test_default_pair_without_yaml(self):
+        for profile in ("ordinary", "oh-my-gah"):
+            plan = dry_run("--profile", profile)
+            actor = plan["actor"]
+            self.assertTrue(actor["mtp_enabled"])
+            self.assertEqual(actor["env"]["ORA_MTP_DRAFTER_CKPT"], "temporal_repeat")
+            self.assertEqual(actor["env"]["DFLASH_SHORT_BLOCK"], "6")
+            self.assertEqual(actor["env"]["DFLASH_ACTION_SKIP"], "1")
+            self.assertEqual(Path(actor["dflash2_checkpoint"]).name, "dflash2-nvfp4")
+            self.assertNotIn("DFLASH_ACTION_SKIP", plan["thinker"]["env"])
+
+    def test_ordinary_defaults_to_temporal_repeat(self):
+        with patch.dict(os.environ, {**dict.fromkeys(FLAGS, "1"), "ORA_MTP_DRAFTER_CKPT": "external"}):
+            plan = dry_run("--config", str(PAIR))
             self.assertEqual(plan["runtime_profile"], "ordinary")
-            self.assertFalse(plan["actor"]["mtp_enabled"])
+            self.assertTrue(plan["actor"]["mtp_enabled"])
+            self.assertEqual(plan["actor"]["env"]["ORA_MTP_DRAFTER_CKPT"], "temporal_repeat")
+            self.assertEqual(plan["actor"]["env"]["DFLASH_SHORT_BLOCK"], "6")
+            self.assertEqual(plan["actor"]["env"]["DFLASH_ACTION_SKIP"], "1")
             for key in ("actor", "thinker"):
                 env = cli._merge_role_env(plan[key]["env"])
                 self.assertEqual(env["ORA_MIXED_PREFILL_W8A8"], "0")
-                self.assertNotIn("ORA_MTP_DRAFTER_CKPT", env)
+                self.assertEqual("ORA_MTP_DRAFTER_CKPT" in env, key == "actor")
                 self.assertFalse(set(FLAGS).intersection(env))
                 self.assertTrue(plan[key]["cmd"][1].endswith("serve.py"))
 
@@ -69,6 +83,19 @@ class TestLaunch(unittest.TestCase):
         self.assertIn("--dflash", plan["actor"]["cmd"])
         self.assertIsNone(plan["thinker"])
 
+    def test_verifier_follows_policy_overrides_and_opt_out(self):
+        for profile in ("ordinary", "oh-my-gah"):
+            plan = dry_run("--profile", profile, "--actor-precision", "fp8", "--model-dir", "/opt/models")
+            self.assertIn("/opt/models/dflash2-fp8", plan["actor"]["cmd"])
+            self.assertNotIn("MIXED_DRAFT_CALIBRATION", plan["actor"]["env"])
+            self.assertIn("/opt/models/dflash2-nvfp4", plan["thinker"]["cmd"])
+        cfg = load_deployment_config(CONFIGS / "single_gpu_actor_nvfp4.yaml")
+        cfg.actor.mtp_drafter.enabled = False
+        self.assertEqual(cfg.configured_checkpoints(), [cfg.actor.checkpoint])
+        direct = dry_run("--profile", "oh-my-gah", "--config", str(SINGLE), "--no-temporal-repeat")
+        self.assertFalse(direct["actor"]["mtp_enabled"])
+        self.assertNotIn("ORA_MTP_DRAFTER_CKPT", direct["actor"]["env"])
+
     def test_direct_command_parses(self):
         plan = dry_run("--profile", "oh-my-gah", "--config", str(PAIR), "--actor-runner", "direct_actor")
         role = plan["actor"]
@@ -91,12 +118,14 @@ class TestLaunch(unittest.TestCase):
         self.assertEqual([plan["thinker"]["env"][f] for f in FLAGS], ["0", "0", "0"])
         for switch, wanted in (("--no-fast-w8a8-prefill", "0"), ("--fast-w8a8-prefill", "1")):
             plan = dry_run("--profile", "oh-my-gah", switch, "--mtp-drafter", "temporal_repeat")
+            self.assertIn("W8A8" if wanted == "1" else "W8A16", plan["profile_notice"])
+            self.assertIn("preview", plan["profile_notice"])
             for role in ("actor", "thinker"):
                 self.assertEqual(plan[role]["env"]["ORA_MIXED_PREFILL_W8A8"], wanted)
                 self.assertTrue(all(plan[role]["env"][f] == "1" for f in FLAGS))
 
     def test_invalid_modes(self):
-        for switches in (["--actor-runner", "direct_actor"], ["--config", str(PAIR)],
+        for switches in (["--actor-runner", "direct_actor"], ["--mtp-drafter", "model.pt"],
                          ["--profile", "oh-my-gah", "--config", str(SINGLE), "--actor-precision", "fp8"],
                          ["--profile", "oh-my-gah", "--config", str(SINGLE), "--mtp-drafter", "model.pt"]):
             with self.subTest(args=switches), self.assertRaises(ValueError):

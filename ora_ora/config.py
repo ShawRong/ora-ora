@@ -12,7 +12,7 @@ from typing import Any
 
 from ora_ora.connectors import VALID_TRANSPORTS
 from ora_ora.coordinator.multi_actor_hub import RobotPolicy
-from ora_ora.serving.mtp_action_drafter import is_temporal_repeat
+from ora_ora.serving.mtp_action_drafter import TEMPORAL_REPEAT_SENTINEL, is_temporal_repeat
 from ora_ora.serving.single_gpu_dual_role import DualRoleConfig
 from ora_ora.coordinator.bounded_wait import (
     VALID_BRIDGES,
@@ -224,8 +224,8 @@ def load_raw_yaml(path: str | Path) -> dict[str, Any]:
 
 @dataclass
 class MtpDrafterConfig:
-    enabled: bool = False
-    checkpoint: str = ""
+    enabled: bool = True
+    checkpoint: str = TEMPORAL_REPEAT_SENTINEL
     short_block_size: int = 6
 
 
@@ -265,6 +265,7 @@ class ActorRoleConfig:
 
     @property
     def actor_dflash2(self) -> str:
+        # Resolve after CLI overrides so changing runner, policy or drafter never leaves a stale path.
         if self.runner_mode == "direct_actor":
             return ""
         if self.temporal_repeat and not self.dflash2_checkpoint:
@@ -316,6 +317,15 @@ def _serving_pythonpath(serve_script: str, preview: bool) -> str:
     return os.pathsep.join(map(str, paths))
 
 
+def _profile_notice(preview: bool, w8a8: bool) -> str | None:
+    if preview:
+        mode = "W8A8" if w8a8 else "W8A16"
+        return f"oh-my-gah experimental preview uses {mode} prefill. Preview kernels may change outputs."
+    if w8a8:
+        return "ordinary with W8A8 prefill override. Outputs may differ from lossless W8A16."
+    return None
+
+
 @dataclass
 class SharedWorkerDeployment:
     name: str
@@ -344,7 +354,7 @@ class SharedWorkerDeployment:
         return {
             "name": self.name, "profile": self.profile, "target_arch": self.target_arch,
             "runtime_profile": runtime_profile, "deployment_mode": "single_gpu_shared_1plus1",
-            "profile_notice": "oh-my-gah uses W8A8 prefill. Outputs may differ from W8A16.",
+            "profile_notice": _profile_notice(preview=True, w8a8=actor.w8a8),
             "deployment_notice": "Use SingleGpuDualRole with DualRoleConfig in your Python control loop.",
             "gpu_topology": {"required_gpus": 1, "colocated_single_gpu": True,
                              "serialized_startup_required": False, "min_vram_gb_per_gpu": 32,
@@ -397,8 +407,9 @@ class DeploymentConfig:
     def deployment_notice(self) -> str | None:
         if self.is_colocated_single_gpu:
             return (
-                f"Co-located 1-GPU 1+1 Disaggregated Mode "
-                f"(shared GPU {self.actor.gpu_id}; for zero SM contention use 2x GPU)"
+                f"Experimental two-process 1+1 on GPU {self.actor.gpu_id}. "
+                "This configuration ran out of memory on a 32 GB RTX 5090. "
+                "Use the shared-weight worker on that card."
             )
         return None
 
@@ -419,8 +430,8 @@ class DeploymentConfig:
             raise ValueError(f"Invalid coordinator.bridge_policy={self.bridge_policy!r}")
         if self.actor.mtp_drafter.short_block_size < 1:
             raise ValueError("actor.mtp_drafter.short_block_size must be >= 1")
-        if self.actor.mtp_drafter.enabled and not self.actor.mtp_drafter.checkpoint:
-            raise ValueError("actor.mtp_drafter.enabled=true requires a non-empty checkpoint path")
+        if self.actor.mtp_drafter.enabled and not self.actor.mtp_drafter.checkpoint.strip():
+            raise ValueError("actor.mtp_drafter.enabled=true requires temporal_repeat or a learned checkpoint path")
         for role_name, frac in (
             ("actor.mem_fraction_static", self.actor.mem_fraction_static),
             ("thinker.mem_fraction_static", self.thinker.mem_fraction_static),
@@ -528,8 +539,8 @@ class DeploymentConfig:
 
     def configured_checkpoints(self) -> list[str]:
         ckpts = [self.actor.checkpoint]
-        if self.actor.actor_dflash2:
-            ckpts.append(self.actor.actor_dflash2)
+        if verifier := self.actor.actor_dflash2:
+            ckpts.append(verifier)
         if self.actor.mtp_drafter.enabled and not self.actor.temporal_repeat:
             ckpts.append(self.actor.mtp_drafter.checkpoint)
         if self.thinker.enabled:
@@ -540,8 +551,8 @@ class DeploymentConfig:
 
     # Match the official policy and DFlash2 layout used by scripts/download_models.sh.
     def _validate_ordinary_weights(self) -> None:
-        if self.actor.mtp_drafter.enabled:
-            raise ValueError("Actor MTP requires --profile oh-my-gah")
+        if self.actor.mtp_drafter.enabled and not self.actor.temporal_repeat:
+            raise ValueError("Learned Actor drafters require --profile oh-my-gah")
         roles = (self.actor, self.thinker) if self.thinker.enabled else (self.actor,)
         for role in roles:
             defaults = PRECISION_DEFAULTS[role.precision]
@@ -666,10 +677,7 @@ class DeploymentConfig:
             "name": self.name,
             "profile": self.profile,
             "runtime_profile": runtime_profile,
-            "profile_notice": (
-                "oh-my-gah experimental preview enables W8A8 prefill. Outputs may differ from lossless W8A16."
-                if preview and w8a8 else ("oh-my-gah experimental preview with W8A16 prefill." if preview else None)
-            ),
+            "profile_notice": _profile_notice(preview, w8a8),
             "target_arch": self.target_arch,
             "deployment_mode": (
                 "colocated_1gpu_1plus1"
@@ -705,6 +713,7 @@ class DeploymentConfig:
                 "ws_url": f"ws://{self.actor.host}:{self.actor.port}/",
                 "gpu_id": self.actor.gpu_id,
                 "precision": self.actor.precision,
+                "dflash2_checkpoint": actor_dflash2,
                 "mem_fraction_static": self.actor.mem_fraction_static,
                 "mtp_enabled": bool(self.actor.mtp_drafter.enabled),
                 "env": actor_env,
@@ -876,8 +885,8 @@ def load_deployment_config(
         fast_host_pipe=bool(act_d.get("fast_host_pipe", True)),
         mixed_prefill_w8a8=bool(act_d.get("mixed_prefill_w8a8", False)),
         mtp_drafter=MtpDrafterConfig(
-            enabled=bool(mtp_d.get("enabled", False)),
-            checkpoint=str(mtp_d.get("checkpoint") or ""),
+            enabled=bool(mtp_d.get("enabled", act_d.get("action_only", True))),
+            checkpoint=str(mtp_d.get("checkpoint", TEMPORAL_REPEAT_SENTINEL) or ""),
             short_block_size=int(mtp_d.get("short_block_size", 6)),
         ),
     )

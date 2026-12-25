@@ -99,9 +99,11 @@ def _terminate_process_group(proc: subprocess.Popen[Any], grace_s: float = 5.0) 
 
 def _merge_role_env(role_env: dict[str, str]) -> dict[str, str]:
     env = dict(os.environ)
-    # Only an explicitly configured Actor drafter may enable MTP.
+    # Discard inherited drafter settings before applying the resolved role environment.
     env.pop("ORA_MTP_DRAFTER_CKPT", None)
     env.pop("DFLASH_SHORT_BLOCK", None)
+    env.pop("DFLASH_ACTION_SKIP", None)
+    env.pop("MIXED_DRAFT_CALIBRATION", None)
     for flag in PREVIEW_KERNELS:
         env.pop("ORA_" + flag.upper(), None)
     existing_pp = env.get("PYTHONPATH", "")
@@ -143,7 +145,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             if not args.dry_run:
                 raise ValueError("Use --dry-run for the plan or run SingleGpuDualRole in your Python control loop")
             precisions = (args.precision, args.actor_precision, args.thinker_precision)
-            if (args.actor_runner or args.actor_checkpoint or args.thinker_checkpoint or args.mtp_drafter
+            if (args.actor_runner or args.actor_checkpoint or args.thinker_checkpoint
+                    or args.mtp_drafter is not None or args.no_temporal_repeat
                     or args.transport or args.w_wait_ms is not None or args.wait_ready
                     or any(p not in (None, "nvfp4") for p in precisions)):
                 raise ValueError("Shared NVFP4 worker accepts --model-dir and no separate server overrides")
@@ -172,7 +175,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         cfg.actor.checkpoint = args.actor_checkpoint
     if args.thinker_checkpoint:
         cfg.thinker.checkpoint = args.thinker_checkpoint
-    if args.mtp_drafter:
+    if args.no_temporal_repeat:
+        cfg.actor.mtp_drafter.enabled = False
+    elif args.mtp_drafter is not None:
         cfg.actor.mtp_drafter.enabled = True
         cfg.actor.mtp_drafter.checkpoint = args.mtp_drafter
     if args.transport:
@@ -298,7 +303,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "python": platform.python_version(),
         "python_ge_3_12": sys.version_info >= (3, 12),
         "platform": platform.platform(),
-        "target_hardware_v0_1": f"{gpu['name']} ({gpu['sm_arch']})",
+        "target_hardware": f"{gpu['name']} ({gpu['sm_arch']})",
         "deployment_notice": deployment_notice,
         "gpu_topology": gpu_topology,
         "gdn_state_spec": CANONICAL_ORA_GDN_SPEC.to_dict(),
@@ -335,25 +340,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Inspect (--dry-run) or launch Actor/Thinker serving processes")
     p_serve.add_argument(
         "--profile", choices=RUNTIME_PROFILES, default="ordinary",
-        help="ordinary (default) uses lossless W8A16 prefill. oh-my-gah enables the experimental W8A8 preview.",
+        help="ordinary (default) uses lossless W8A16. oh-my-gah enables preview kernels and W8A8. "
+             "Both default to target-verified TemporalRepeat for action-only Actors.",
     )
     p_serve.add_argument("--config", type=Path, default=None, help="Path to YAML deployment config")
     p_serve.add_argument("--precision", choices=VALID_PRECISIONS, default=None, help="Shared Actor+Thinker precision override")
-    p_serve.add_argument("--actor-runner", choices=ACTOR_RUNNERS, help="Override actor.runner_mode")
+    p_serve.add_argument("--actor-runner", choices=ACTOR_RUNNERS,
+                         help="Override the Actor runner. direct_actor requires oh-my-gah, NVFP4 and one action-only client.")
     p_serve.add_argument("--actor-precision", choices=VALID_PRECISIONS, default=None, help="Independent Fast-Actor precision (e.g. nvfp4)")
     p_serve.add_argument("--thinker-precision", choices=VALID_PRECISIONS, default=None, help="Independent Slow-Thinker precision (e.g. fp8)")
     p_serve.add_argument("--actor-checkpoint", default=None, help="Override Fast-Actor checkpoint path")
     p_serve.add_argument("--thinker-checkpoint", default=None, help="Override Slow-Thinker checkpoint path")
     p_serve.add_argument("--model-dir", default=None, help="Base directory for Ora checkpoints (default: $ORA_MODEL_DIR or ./models)")
-    p_serve.add_argument("--mtp-drafter", default=None, help="Actor checkpoint or temporal_repeat for --profile oh-my-gah")
+    drafter = p_serve.add_mutually_exclusive_group()
+    drafter.add_argument("--mtp-drafter", help="Actor drafter override. temporal_repeat is the zero-weight default. "
+                         "Learned checkpoints require --profile oh-my-gah.")
+    drafter.add_argument("--no-temporal-repeat", action="store_true",
+                         help="Disable the Actor drafter for this launch. Thinker DFlash2 stays enabled.")
     p_serve.add_argument("--transport", choices=VALID_TRANSPORTS, default=None, help="GDN StateConnector transport")
     p_serve.add_argument("--w-wait-ms", type=float, default=None, help="Mid-episode bounded wait ms (0 = pure async)")
-    p_serve.add_argument("--fast-w8a8-prefill", action=argparse.BooleanOptionalAction, help="Opt-in fast W8A8 prefill for NVFP4 Attn/GDN layers (ORA_MIXED_PREFILL_W8A8=1; default 0 lossless)")
+    p_serve.add_argument("--fast-w8a8-prefill", action=argparse.BooleanOptionalAction,
+                         help="Override NVFP4 prefill. ordinary defaults to W8A16 and oh-my-gah defaults to W8A8. "
+                              "Use --no-fast-w8a8-prefill for W8A16.")
     p_serve.add_argument("--wait-ready", action="store_true", help="Wait for Actor port readiness before launching Thinker (always on in 1-GPU co-located mode)")
     p_serve.add_argument("--ready-timeout", type=float, default=300.0, help="Seconds to wait for Actor TCP readiness in serialized startup")
     p_serve.add_argument("--ora-root", default=None, help="Path to upstream amazon-far/Ora checkout (or $ORA_REPO_DIR)")
     p_serve.add_argument("--ora-serve-script", default=None, help="Explicit path to Ora serving/sglang/serve.py")
-    p_serve.add_argument("--dry-run", action="store_true", help="Print resolved launch plan JSON without starting servers")
+    p_serve.add_argument("--dry-run", action="store_true",
+                         help="Print the resolved JSON launch plan without starting servers. Required for shared workers.")
     p_serve.set_defaults(func=_cmd_serve)
 
     # doctor

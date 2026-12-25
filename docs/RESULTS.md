@@ -3,14 +3,20 @@
 These results cover the [README benchmarks](../README.md) on RTX 5090 GPUs with CUDA 13.0.
 The optimized pairs use both runtime and kernel optimizations.
 
-## v0.3.0 NVFP4
+## NVFP4 serving and replay verification
 
-The three runs measure different workloads. DirectActor reports a single Actor's rate,
+The measurements cover three workloads. DirectActor reports a single Actor's rate,
 the shared worker includes planning, and the fleet rate combines both robots.
 
-### DirectActor latency and replay parity
+### DirectActor
 
-| [DirectActor](../ora_ora/serving/direct_actor_runtime.py) prefill | Action P50 | Action P95 | Actor rate |
+[DirectActor](../ora_ora/serving/direct_actor_runtime.py) serves one action session.
+`TemporalRepeat` proposes tokens from the previous action without separate drafter weights.
+The target verifies the block. If it rejects a token, DirectActor restores the GDN state
+at the end of the accepted prefix. `LazySuffix` flushes deferred tokens before the next
+turn or state export.
+
+| Standalone Actor prefill | Action P50 | Action P95 | Actor rate |
 |---|---:|---:|---:|
 | W8A8 (`--profile oh-my-gah`) | **62.75 ms** | 64.87 ms | 15.94 Hz |
 | Lossless W8A16 (`--no-fast-w8a8-prefill`) | **71.46 ms** | 73.48 ms | 13.99 Hz |
@@ -43,9 +49,10 @@ The copy timing excludes verification.
 | Effective action rate | 3.87 Hz | **10.58 Hz** | 2.73× |
 | Maximum inter-action gap | 1,095.7 ms | **137.80 ms** | −87.4% |
 
+The shared worker recorded **77.8 ms P50 / 110.6 ms P95** action latency.
 The comparison includes differences in precision and scheduling.
 
-### `1+N` fleet with two robots
+### Multi-robot `1+N`
 
 In the live [`1+2` configuration](../configs/fleet_1plus2_nvfp4.yaml),
 [MultiActorHub](../ora_ora/coordinator/multi_actor_hub.py) serialized requests to one
@@ -61,53 +68,10 @@ contamination. Two Actors time-sharing one Actor GPU produced **7.13 Hz aggregat
 The stall measurement covers time spent waiting for mid-episode plans. The hub
 waits synchronously for opening plans.
 
-## v0.2.0 NVFP4 preview (`--profile oh-my-gah`)
+## SGLang serving baselines
 
-### DirectActor and live replay
-
-The packaged [DirectActor runtime](../ora_ora/serving/direct_actor_runtime.py) runs a single action session.
-`LazySuffix` flushes deferred tokens before the next turn or state export.
-[TemporalRepeat](../ora_ora/serving/mtp_action_drafter.py) drafts from the previous action with zero additional weights.
-
-| Steady state on RTX 5090 GPU 7 | Action P50 | Action P95 | Actor rate |
-|---|---:|---:|---:|
-| Lossless W8A16 | 79.16 ms | 82.75 ms | 12.63 Hz |
-| W8A8 | 70.64 ms | 74.31 ms | 14.16 Hz |
-
-The benchmark recorded bit-exact matches for 400/400 actions and 80/80 GDN snapshots (51.51 MB each).
-These checks apply to the tested runs. W8A8 can change outputs.
-
-In a separate live `1+1` replay on two RTX 5090s, DirectActor reached **76.15 ms P50 / 84.24 ms P95**.
-P50 fell **30.8%** from the SGLang Actor's 109.99 ms. The maximum gap was 84.66 ms,
-mid-episode think stall was 0.0 ms and 5/5 GDN snapshots matched.
-
-The [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) selects DirectActor.
-For the [two-GPU preview](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml), pass `--actor-runner direct_actor`
-to override SGLang. Add `--no-fast-w8a8-prefill` for W8A16 prefill on either topology.
-
-### Packaged SM120 kernels
-
-`compute-sanitizer memcheck` reported zero errors. The timings below measure individual components.
-
-| Kernel | Measurement | Verification |
-|---|---|---|
-| [Hybrid FP8 ViT](../ora_ora/kernels/vit_fp8_sm120.py) | 18.81 → 12.75 ms | 86/86 frames, minimum cosine similarity 0.999085 |
-| [Fused SiLU+AWQ+NVFP4 and GemmaRMSNorm+NVFP4](../ora_ora/kernels/fused_norm_nvfp4_sm120.py) | −1.71 ms/turn | 117/117 bit-exact checks |
-| [Zero-repack dual-pass FP8](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 12.67 ms at `M=917`, 2.20×–4.62× at `M=16..128` | Maximum relative L2 error 0.0018 |
-| [Single-GEMM three-term NVFP4](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 11.57 ms at `M=917` | — |
-
-### Real-time closed-loop simulation
-
-Across six `abc-sim` tasks × five seeds, the NVFP4 preview completed **25/30 (83.3%)** episodes by 60 s,
-**23/30 (76.7%)** by 45 s and **13/30 (43.3%)** by 30 s. Median time to success was **29.75 s**
-among successful episodes. The Thinker produced **0/186 (0.00%)** empty plans.
-Live GDN imports succeeded on **156/156 (100%)** attempts.
-
-## Serving latency
-
-The remaining tables report the original v0.1 measurements.
-
-The servers processed recorded observations from `spell_bair` (seed 0) as fast as possible.
+For the unified and disaggregated baselines, servers processed recorded observations
+from `spell_bair` (seed 0) as fast as possible.
 The pairs used asynchronous planning and W8A16 prefill.
 
 | Deployment (Actor / Thinker) | Action P50 / P95 | Max gap | Total mid-episode planning stall | Effective rate |
@@ -121,9 +85,10 @@ The pairs used asynchronous planning and W8A16 prefill.
 The unified run had 75–77 actions and 19–20 planning calls. Each pair ran 80 actions and six planning calls.
 The rates reflect both GPU count and planning frequency. The unified NVFP4 run stopped with a WebSocket error.
 
-## Component latency
+## Component latency and ablations
 
-Actor measurements use one GPU with speculation off. Thinker measurements use DFlash2 for 32 tokens.
+The single-GPU SGLang Actor ablation disabled speculation to isolate kernel latency.
+The Thinker used DFlash2 for 32 tokens. The GDN row measures live transfers between two GPUs.
 
 | Component | Baseline | Optimized |
 |---|---:|---:|
@@ -134,9 +99,19 @@ Actor measurements use one GPU with speculation off. Thinker measurements use DF
 | GDN transfer P50, all pairs | 234.1–234.8 ms | 1.66–1.71 ms |
 
 The live transfers matched every 51.51 MB snapshot. The Actor stalled for about 0.24 ms per transfer.
-A separate upstream TemporalRepeat test reduced NVFP4 Actor P50 from 137.68 ms to 102.21 ms
-with W8A16 and the repeated-action guard off, or 90.59 ms with W8A8 and the guard on.
-Ora-Ora v0.1.0 exposed the Actor drafter settings only.
+The pinned ring was 137×–141× faster than file transfer in these two-GPU runs.
+The shared worker's 0.042 ms copy stays on one GPU.
+
+## Packaged SM120 kernels
+
+`compute-sanitizer memcheck` reported zero errors. The timings below measure individual components.
+
+| Kernel | Measurement | Verification |
+|---|---|---|
+| [Hybrid FP8 ViT](../ora_ora/kernels/vit_fp8_sm120.py) | 18.81 → 12.75 ms (1.48×) | 86/86 frames, minimum cosine similarity 0.999085 |
+| [Fused SiLU+AWQ+NVFP4 and GemmaRMSNorm+NVFP4](../ora_ora/kernels/fused_norm_nvfp4_sm120.py) | −1.71 ms/turn | 117/117 bit-exact checks |
+| [Zero-repack dual-pass FP8](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 12.67 ms at `M=917`, 2.20×–4.62× at `M=16..128` | Maximum relative L2 error 0.0018 |
+| [Single-GEMM three-term NVFP4](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 11.57 ms at `M=917` | — |
 
 The [SM120 dispatch table](../ora_ora/serving/dispatch_sm120.json) lists per-shape
 measurements for the selected kernels. Some alternatives were slower in CUDA Graphs.
@@ -149,14 +124,17 @@ prefill result was inconclusive (0.8717× in isolation and 1.0174× in a graph).
 
 Each `abc-sim` run used the same six tasks and five seeds per task, with a 60-second limit.
 
-| System | Success by 60 s | Success by 30 s | Median time to success | Empty plans |
-|---|---:|---:|---:|---:|
-| Baseline FP8, text only | 9/30 | 4/30 | 40.74 s | 26.85% |
-| Baseline FP8, file transfer | 23/30 | 9/30 | 32.47 s | 0.54% |
-| Ora-Ora FP8, shared memory | 23/30 | 14/30 | 29.57 s | 0.00% |
-| Ora-Ora NVFP4, shared memory | 23/30 | 15/30 | 27.56 s | 0.51% |
+| System | Success by 60 s | Success by 30 s | Median time to success | Empty plans | Live GDN imports |
+|---|---:|---:|---:|---:|---:|
+| Baseline FP8, text only | 9/30 | 4/30 | 40.74 s | 26.85% | — |
+| Baseline FP8, file transfer | 23/30 | 9/30 | 32.47 s | 0.54% | — |
+| Ora-Ora FP8, shared memory | 23/30 | 14/30 | 29.57 s | 0.00% | 164/164 |
+| Ora-Ora NVFP4, ordinary | 23/30 | 15/30 | 27.56 s | 0.51% | 167/169 (98.8%) |
+| Ora-Ora NVFP4, preview | 25/30 | 13/30 | 29.75 s | 0.00% | 156/156 (100%) |
 
 Medians include successful episodes only. Empty-plan rates use executed Thinker calls.
-GDN imports succeeded on 164/164 FP8 and 167/169 NVFP4 attempts with the shared-memory ring.
+Both NVFP4 runs used shared memory. The preview completed **23/30 (76.7%)** episodes
+by 45 s, produced **0/186** empty plans and imported **156/156** GDN snapshots.
+The file-backed FP8 run measured 302.1 ms per live transfer.
 
 Full ablations and methodology will appear in the upcoming paper and technical blog.

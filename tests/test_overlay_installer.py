@@ -272,11 +272,13 @@ class TestOverlayInstallerAndHooks(unittest.TestCase):
         self.assertEqual(plan_def["actor"]["env"]["OMNI_ATTENTION_BACKEND"], "flashinfer")
         self.assertIn("overlay", plan_def["actor"]["env"]["PYTHONPATH"])
 
-        rc_fast, out_fast = _run_cli(
-            ["serve", "--config", str(CONFIGS_DIR / "pair_2gpu_nvfp4.yaml"), "--fast-w8a8-prefill", "--dry-run"]
-        )
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc_fast, out_fast = _run_cli(
+                ["serve", "--config", str(CONFIGS_DIR / "pair_2gpu_nvfp4.yaml"), "--fast-w8a8-prefill", "--dry-run"]
+            )
         self.assertEqual(rc_fast, 0)
         plan_fast = json.loads(out_fast)
+        self.assertIn(plan_fast["profile_notice"], err.getvalue())
         self.assertEqual(plan_fast["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "1")
 
     def test_04_wait_port_tcp_readiness_and_timeout(self) -> None:

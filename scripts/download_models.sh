@@ -56,12 +56,7 @@ case "${PRECISION}" in
     download_repo "Amazon-FAR/Ora-FP8" "policy-fp8"
     download_repo "Amazon-FAR/Ora-DFlash2-FP8" "dflash2-fp8"
     ;;
-  mixed_nvfp4_fp8)
-    download_repo "Amazon-FAR/Ora-NVFP4" "policy-nvfp4"
-    download_repo "Amazon-FAR/Ora-FP8" "policy-fp8"
-    download_repo "Amazon-FAR/Ora-DFlash2-FP8" "dflash2-fp8"
-    ;;
-  all)
+  mixed_nvfp4_fp8|all)
     download_repo "Amazon-FAR/Ora-NVFP4" "policy-nvfp4"
     download_repo "Amazon-FAR/Ora-DFlash2-NVFP4" "dflash2-nvfp4"
     download_repo "Amazon-FAR/Ora-FP8" "policy-fp8"

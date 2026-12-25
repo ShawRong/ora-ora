@@ -18,19 +18,24 @@ Run these commands from the Ora-Ora root with upstream Ora in ../Ora.
 
 ## Choose one launch
 Append --dry-run to inspect a launch plan on CPU without loading weights.
-Start real robots with --profile ordinary (lossless W8A16, Actor speculation off).
+Start real robots with --profile ordinary, official weights and lossless W8A16 prefill.
+Both profiles default to target-verified, zero-weight TemporalRepeat for action-only Actors.
+SGLang uses the matching official DFlash2 checkpoint. Disable Actor drafting with
+--no-temporal-repeat or set actor.mtp_drafter.enabled to false in YAML.
+Learned Actor drafters require SGLang, --profile oh-my-gah and --mtp-drafter PATH.
 
     ora-ora serve --profile ordinary --config configs/single_gpu_actor_nvfp4.yaml
     ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
 
 Use --profile oh-my-gah for preview SM120 kernels and W8A8 prefill. Outputs may change.
-These configs enable zero-weight TemporalRepeat. Add --no-fast-w8a8-prefill for W8A16 prefill.
-The single-GPU Actor uses DirectActor. The pair defaults to SGLang unless overridden as below.
+Add --no-fast-w8a8-prefill for W8A16 preview prefill. Other preview kernels stay enabled.
+The single-GPU preview uses DirectActor. The pair defaults to SGLang unless overridden below.
+DirectActor requires one NVFP4 action-only client and the preview profile.
 
     ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
     ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor
 
-## v0.3.0 deployment plans
+## Deployment plans
     ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
     ora-ora serve --profile ordinary --config configs/fleet_1plus2_nvfp4.yaml --dry-run
 
@@ -38,8 +43,9 @@ The [shared worker](ora_ora/serving/single_gpu_dual_role.py) is an in-process Py
 Use SingleGpuDualRole(DualRoleConfig.from_yaml(path)) with W8A8. The CLI only prints its plan.
 For a fleet, launch the services and drive [MultiActorHub](ora_ora/coordinator/multi_actor_hub.py)
 from the client. Keep each robot's session, sequence and snapshot separate.
+Live DirectActor pairs and fleets require pinned_shm.
 
-## v0.3.0 RTX 5090 measurements
+## RTX 5090 measurements
 - [DirectActor](ora_ora/serving/direct_actor_runtime.py) reached 62.75 ms P50 / 64.87 ms P95 (15.94 Hz)
   with W8A8 and 71.46 ms P50 / 73.48 ms P95 (13.99 Hz) with lossless W8A16.
   Replay was 100% bit-exact for 400/400 tokens, 80/80 FP32 actions (cos=1.0) and 80/80 GDN snapshots
@@ -52,11 +58,7 @@ from the client. Keep each robot's session, sequence and snapshot separate.
 - Live 1+2 paired robot_0 (spell_bair) and robot_1 (spell_cat) with one Thinker on GPU 6.
   All 14/14 snapshots (721.16 MB) matched byte for byte with zero cross-robot contamination.
   Both robots recorded 0.0 ms mid-episode think stall. Two Actors shared one Actor GPU at 7.13 Hz aggregate.
-
-## v0.2.0 RTX 5090 measurements
-- Steady-state NVFP4 DirectActor with LazySuffix and TemporalRepeat (P50/P95)
-  W8A16 79.16/82.75 ms (12.63 Hz), W8A8 70.64/74.31 ms (14.16 Hz).
-- Live 1+1 replay 76.15/84.24 ms, 0.0 ms mid-episode think stall, 5/5 GDN matches.
-- Real-time abc-sim preview 25/30 successes by 60 s, 0/186 empty plans, 156/156 GDN imports.
+- NVFP4 preview abc-sim reached 25/30 by 60 s and 13/30 by 30 s, with 0/186 empty plans
+  and 156/156 GDN imports.
 
 [Quickstart](README.md) · [Results](docs/RESULTS.md) · [Architecture](docs/ARCHITECTURE.md)

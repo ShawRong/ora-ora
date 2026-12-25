@@ -19,9 +19,10 @@ actor:
   vision_graph: true
   gdn_prefill_graph: false
   opt_kernels: true
+  # Lossless, target-verified TemporalRepeat requires no learned drafter weights.
   mtp_drafter:
-    enabled: false
-    checkpoint: ${ORA_MTP_DRAFTER_CKPT:-}
+    enabled: true
+    checkpoint: temporal_repeat
     short_block_size: 6
 
 thinker:

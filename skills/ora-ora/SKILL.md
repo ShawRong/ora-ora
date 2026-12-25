@@ -25,10 +25,13 @@ ora-ora doctor --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
 
 ## Choose a profile
 
-- Start real robots with `--profile ordinary`, official weights, lossless W8A16 prefill and Actor speculation off.
+- Start real robots with `--profile ordinary`, official weights and lossless W8A16 prefill.
 - Test `--profile oh-my-gah` in simulation first. W8A8 prefill and preview kernels can change outputs.
   For DirectActor, add `--no-fast-w8a8-prefill` to select W8A16 while retaining preview kernels.
-  The two `oh_my_gah` YAMLs enable zero-weight TemporalRepeat.
+- Both profiles default to zero-weight, target-verified TemporalRepeat for action-only Actors.
+  SGLang uses the matching official DFlash2 checkpoint. Disable Actor drafting with
+  `--no-temporal-repeat` or set `actor.mtp_drafter.enabled` to `false` in YAML.
+  Learned Actor drafters require SGLang, `--profile oh-my-gah` and `--mtp-drafter PATH`.
 
 Inspect the dry-run JSON for GPU assignments, checkpoints and endpoints. Use the same
 profile and config with `doctor` before serving. Launch one configuration at a time.
@@ -46,7 +49,7 @@ ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nv
 ## Two GPUs, one Actor and one Thinker
 
 The pair uses GPU 0 for actions and GPU 1 for planning. Use a [coordinator](../../docs/ARCHITECTURE.md)
-to drive both WebSockets and request GDN transfers. Keep `pinned_shm` for DirectActor.
+to drive both WebSockets and request GDN transfers. Keep `pinned_shm` for live DirectActor pairs and fleets.
 Omit the runner override in the second command to benchmark the SGLang Actor.
 
 ```bash
@@ -81,7 +84,7 @@ in the client. Create one hub per episode with the robot count, Thinker callback
 For device exports, supply an `export` callback and return the matching import receipt
 with the Thinker result. Poll each robot before dispatching its next plan.
 
-## v0.3.0 RTX 5090 reference measurements
+## RTX 5090 reference measurements
 
 | [DirectActor](../../ora_ora/serving/direct_actor_runtime.py) | P50 | P95 | Rate |
 |---|---:|---:|---:|

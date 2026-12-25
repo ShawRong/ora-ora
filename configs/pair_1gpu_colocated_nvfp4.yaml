@@ -1,3 +1,4 @@
+# Experimental two-process pair. Observed OOM on a 32 GB RTX 5090. Prefer single_gpu_shared_1plus1_nvfp4.yaml.
 # Co-located NVFP4 pair. The Actor starts first and both roles share GPU 0.
 name: pair_1gpu_colocated_nvfp4
 profile: P2_pair_1gpu_colocated
@@ -22,9 +23,10 @@ actor:
   gdn_prefill_graph: false
   opt_kernels: true
   fsq_decode_gpu: true
+  # Lossless, target-verified TemporalRepeat requires no learned drafter weights.
   mtp_drafter:
-    enabled: false
-    checkpoint: ${ORA_MTP_DRAFTER_CKPT:-}
+    enabled: true
+    checkpoint: temporal_repeat
     short_block_size: 6
 
 thinker:

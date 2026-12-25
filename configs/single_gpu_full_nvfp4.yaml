@@ -22,9 +22,10 @@ actor:
   gdn_prefill_graph: false
   opt_kernels: true
   fsq_decode_gpu: true
+  # Unified planning and action generation use the standard DFlash2 path.
   mtp_drafter:
     enabled: false
-    checkpoint: ${ORA_MTP_DRAFTER_CKPT:-}
+    checkpoint: temporal_repeat
     short_block_size: 6
 
 thinker:

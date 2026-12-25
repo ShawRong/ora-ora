@@ -51,7 +51,7 @@
   </text>
   <rect x="936" y="24" width="228" height="32" rx="16" fill="#0F2937" stroke="#14B8A6" stroke-width="1.2"/>
   <text x="1050" y="45" fill="#5EEAD4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" text-anchor="middle">
-    v0.1.0 · 2× RTX 5090
+    1+1 · 2× RTX 5090
   </text>
 
   <rect x="34" y="114" width="262" height="398" rx="14" fill="#131E33" stroke="#334155" stroke-width="1.5"/>
@@ -90,7 +90,7 @@
 
   <rect x="430" y="156" width="166" height="106" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
   <text x="442" y="177" fill="#34D399" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">1. VISION ENCODER</text>
-  <text x="442" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">27L BF16 ViT</text>
+  <text x="442" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">27L ViT · BF16 / FP8</text>
   <text x="442" y="218" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">FA4 CUDA Graph</text>
   <text x="442" y="236" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">Camera frames</text>
   <text x="442" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">Visual tokens</text>
@@ -107,13 +107,13 @@
   <text x="830" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">4,102-Row Subvocab</text>
   <text x="830" y="218" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Skips 252k lm_head</text>
   <text x="830" y="236" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">5 FSQ tokens</text>
-  <text x="830" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">GPU decoding</text>
+  <text x="830" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">TemporalRepeat</text>
 
   <rect x="1002" y="156" width="148" height="106" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
   <text x="1014" y="177" fill="#34D399" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">4. KV &amp; GATE</text>
   <text x="1014" y="198" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600">KV Eviction</text>
   <text x="1014" y="218" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Action KV cache</text>
-  <text x="1014" y="236" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Pre-mask p_think</text>
+  <text x="1014" y="236" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Optional p_think</text>
   <text x="1014" y="252" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">Commit-safe export</text>
 
   <line x1="596" y1="209" x2="611" y2="209" stroke="#10B981" stroke-width="2" marker-end="url(#arrowEmerald)"/>
@@ -145,7 +145,7 @@
 
   <rect x="430" y="440" width="222" height="74" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
   <text x="444" y="461" fill="#38BDF8" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">GDN SLOT IMPORT</text>
-  <text x="444" y="482" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Sequence and checksum checks</text>
+  <text x="444" y="482" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Sequence · optional checksum</text>
   <text x="444" y="501" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Copy into the live GDN slot</text>
 
   <rect x="670" y="440" width="236" height="74" rx="10" fill="#0F172A" stroke="#1E3A5F" stroke-width="1.2"/>
@@ -166,7 +166,7 @@
 
   <path d="M 412 246 L 348 246 L 348 450 L 300 450" fill="none" stroke="#34D399" stroke-width="2.2" stroke-dasharray="5,3" marker-end="url(#arrowEmerald)"/>
   <rect x="336" y="274" width="24" height="148" rx="6" fill="#0B1120"/>
-  <text x="352" y="348" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" text-anchor="middle" transform="rotate(-90 352 348)">FSQ Actions + p_think</text>
+  <text x="352" y="348" fill="#6EE7B7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" text-anchor="middle" transform="rotate(-90 352 348)">FSQ Actions</text>
 
   <path d="M 296 346 L 320 346 L 320 468 L 408 468" fill="none" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowSky)"/>
   <text x="364" y="488" fill="#7DD3FC" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" text-anchor="middle">Async Trigger</text>

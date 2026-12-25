@@ -1,7 +1,7 @@
 # Installation
 
 The CLI and CPU tests run on Linux or macOS with Python 3.12 or newer.
-The tested serving setup uses Linux x86_64, Python 3.12, CUDA 13.0 and two RTX 5090 GPUs.
+The tested serving setups use Linux x86_64, Python 3.12, CUDA 13.0 and one or two RTX 5090 GPUs.
 
 ## Inspect a deployment on CPU
 
@@ -62,20 +62,58 @@ match the download option to the [configuration](../configs/).
 Review `serving_runtime.warnings` and use `install-overlay --check` to verify the overlay.
 Path checks cannot authenticate weights or confirm available GPU memory.
 
-`ordinary` uses W8A16 prefill by default. `--fast-w8a8-prefill` opts into W8A8 for one launch.
-For the experimental W8A8 profile, pass `--profile oh-my-gah` to both `doctor` and `serve`.
-The two `oh_my_gah` configs enable `--mtp-drafter temporal_repeat` without a learned drafter checkpoint.
-Other configs disable Actor speculation by default. Learned drafters require a separate checkpoint.
+## Choose a profile and drafter
 
-The pair configurations use `pinned_shm`. The `--transport auto` option selects the same
-ring. For the file-backed fallback, set `ORA_GDN_V2_SHM_DIR` to a writable directory
-visible to both processes and pass `--transport ogdn1_file` to `serve`.
+`ordinary` defaults to lossless W8A16 prefill. For experimental SM120 kernels and W8A8
+prefill, pass `--profile oh-my-gah` to both `doctor` and `serve`. W8A8 can change outputs.
+`--fast-w8a8-prefill` opts into W8A8 for one ordinary launch.
+
+Both profiles enable target-verified `TemporalRepeat` for action-only Actors. It needs
+no separate learned action drafter. SGLang uses the matching official DFlash2 checkpoint
+for verification. The mixed download includes NVFP4 DFlash2 for the Actor and FP8
+DFlash2 for the Thinker.
+
+To disable Actor speculation, pass `--no-temporal-repeat` to `serve` or set
+`actor.mtp_drafter.enabled` to `false` in YAML. The Thinker keeps DFlash2 for text.
+To use a learned Actor drafter, select SGLang and pass `--profile oh-my-gah` with
+`--mtp-drafter PATH` pointing to a separate checkpoint.
+
+## DirectActor preview
+
+The [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) selects DirectActor.
+For the [two-GPU preview](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml), override the SGLang Actor
+with `--actor-runner direct_actor`. On either topology, DirectActor requires
+`--profile oh-my-gah`, NVFP4 and one action-only client. Add `--no-fast-w8a8-prefill` for W8A16 prefill.
+Other preview kernels stay enabled.
+
+```bash
+ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml --dry-run
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --actor-runner direct_actor --dry-run
+```
+
+## State transfer and deployment options
+
+Live DirectActor pairs and fleets require `pinned_shm`. SGLang pairs support
+`pinned_shm`, `auto` (selects the same ring) and `ogdn1_file`. For file transfer,
+set `ORA_GDN_V2_SHM_DIR` to a writable directory visible to both processes
+and pass `--transport ogdn1_file` to `serve`.
 
 Use `--wait-ready` to wait for the Actor port before starting the Thinker.
 The experimental [co-located pair](../configs/pair_1gpu_colocated_nvfp4.yaml) always waits.
-Memory use and graph capture for this co-located configuration remain unverified.
-For a single process, choose the [Actor-only](../configs/single_gpu_actor_nvfp4.yaml)
-or [unified](../configs/single_gpu_full_nvfp4.yaml) NVFP4 configuration. Both disable the GDN bridge.
+This two-process configuration ran out of memory on a 32 GB RTX 5090.
+Use the shared-weight worker on that card when you need both roles.
+
+- **One GPU, shared weights.** Inspect the [shared plan](../configs/single_gpu_shared_1plus1_nvfp4.yaml)
+  with `--profile oh-my-gah --dry-run`. The CLI only prints the plan. Apply its `env` before
+  starting Python. In your control loop, load `DualRoleConfig.from_yaml(path)` and pass it to
+  [`SingleGpuDualRole`](../ora_ora/serving/single_gpu_dual_role.py). This worker requires W8A8.
+- **One GPU, single role or unified serving.** The [Actor-only](../configs/single_gpu_actor_nvfp4.yaml)
+  and [unified](../configs/single_gpu_full_nvfp4.yaml) configurations disable the GDN bridge.
+  Unified planning and action generation use standard DFlash2 with TemporalRepeat disabled.
+- **Two GPUs, two robots.** The [fleet plan](../configs/fleet_1plus2_nvfp4.yaml) starts an
+  SGLang Actor and a serialized Thinker. Check the GPU IDs before launching.
+  Drive [`MultiActorHub`](../ora_ora/coordinator/multi_actor_hub.py) from the client with
+  a separate session, observations and transfer receipts for each robot.
 
 ## Restore upstream Ora
 

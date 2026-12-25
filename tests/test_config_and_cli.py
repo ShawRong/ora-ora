@@ -18,6 +18,7 @@ from ora_ora.config import load_deployment_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIGS_DIR = REPO_ROOT / "configs"
+DRAFTER_ENV = {"ORA_MTP_DRAFTER_CKPT": "temporal_repeat", "DFLASH_SHORT_BLOCK": "6", "DFLASH_ACTION_SKIP": "1"}
 
 
 def _run_cli(argv: list[str]) -> tuple[int, str]:
@@ -47,7 +48,7 @@ class TestConfigAndCli(unittest.TestCase):
         for filename, (exp_ap, exp_tp, exp_thk_enabled) in expected_configs.items():
             cfg = load_deployment_config(
                 CONFIGS_DIR / filename,
-                env={"ORA_MODEL_DIR": "/opt/ora-models", "ORA_MTP_DRAFTER_CKPT": ""},
+                env={"ORA_MODEL_DIR": "/opt/ora-models", "ORA_MTP_DRAFTER_CKPT": "external"},
             )
             self.assertEqual(cfg.actor.precision, exp_ap)
             self.assertEqual(cfg.thinker.precision, exp_tp)
@@ -59,6 +60,16 @@ class TestConfigAndCli(unittest.TestCase):
             if filename.startswith("pair_2gpu_"):
                 self.assertEqual(plan["actor"]["env"]["ORA_FSQ_DECODE_GPU"], "1")
             actor_cmd = plan["actor"]["cmd"]
+            verifier = f"/opt/ora-models/dflash2-{exp_ap}"
+            self.assertEqual(plan["actor"]["dflash2_checkpoint"], verifier)
+            self.assertEqual(actor_cmd[actor_cmd.index("--dflash") + 1], verifier)
+            self.assertIn(verifier, cfg.configured_checkpoints())
+            self.assertNotIn("temporal_repeat", cfg.configured_checkpoints())
+            self.assertEqual(plan["actor"]["mtp_enabled"], cfg.actor.action_only)
+            if cfg.actor.action_only:
+                self.assertTrue(DRAFTER_ENV.items() <= plan["actor"]["env"].items())
+            else:
+                self.assertTrue(DRAFTER_ENV.keys().isdisjoint(plan["actor"]["env"]))
             # Must use sys.executable + real upstream Ora flags (--checkpoint, NOT --model-path)
             self.assertEqual(actor_cmd[0], sys.executable)
             self.assertIn("--checkpoint", actor_cmd)
@@ -68,8 +79,10 @@ class TestConfigAndCli(unittest.TestCase):
 
             if exp_ap == "nvfp4":
                 self.assertEqual(plan["actor"]["env"]["SGLANG_DISABLE_SILU_FP4_QUANT_FUSION"], "1")
+                self.assertEqual(plan["actor"]["env"]["MIXED_DRAFT_CALIBRATION"], verifier + "/draft-calibration.json")
 
             if exp_thk_enabled:
+                self.assertTrue(DRAFTER_ENV.keys().isdisjoint(plan["thinker"]["env"]))
                 thk_cmd = plan["thinker"]["cmd"]
                 self.assertEqual(thk_cmd[0], sys.executable)
                 self.assertIn("--checkpoint", thk_cmd)
@@ -87,7 +100,8 @@ class TestConfigAndCli(unittest.TestCase):
             "ORA_PROFILE": "oh-my-gah",
             "ORA_MIXED_PREFILL_W8A8": "1",
             "ORA_MTP_DRAFTER_CKPT": "external",
-            "DFLASH_SHORT_BLOCK": "6",
+            "DFLASH_SHORT_BLOCK": "99",
+            "DFLASH_ACTION_SKIP": "0",
         }
         args = ["serve", "--config", str(CONFIGS_DIR / "pair_2gpu_nvfp4.yaml"), "--dry-run"]
         with patch.dict(os.environ, inherited), patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -98,22 +112,66 @@ class TestConfigAndCli(unittest.TestCase):
             plan = json.loads(out)
             self.assertEqual(plan["runtime_profile"], "ordinary")
             self.assertEqual(plan["profile"], "P2_pair_2gpu")
-            self.assertFalse(plan["actor"]["mtp_enabled"])
+            self.assertTrue(plan["actor"]["mtp_enabled"])
             for role in ("actor", "thinker"):
                 env = _merge_role_env(plan[role]["env"])
                 self.assertEqual(env["ORA_PROFILE"], "ordinary")
                 self.assertEqual(env["ORA_MIXED_PREFILL_W8A8"], "0")
-                self.assertNotIn("ORA_MTP_DRAFTER_CKPT", env)
-                self.assertNotIn("DFLASH_SHORT_BLOCK", env)
+                actual = {key: env[key] for key in DRAFTER_ENV if key in env}
+                self.assertEqual(actual, DRAFTER_ENV if role == "actor" else {})
+
+    def test_implicit_defaults_and_explicit_opt_out(self) -> None:
+        inherited = {**DRAFTER_ENV, "MIXED_DRAFT_CALIBRATION": "external"}
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, inherited), patch("sys.stderr", io.StringIO()):
+            config = Path(td) / "actor.yaml"
+            for profile in ("ordinary", "oh-my-gah"):
+                args = ["serve", "--profile", profile, "--config", str(config), "--dry-run"]
+                for yaml, flags, enabled in (
+                    ("name: implicit", [], True),
+                    ("name: implicit", ["--no-temporal-repeat"], False),
+                    ("actor:\n  mtp_drafter:\n    enabled: false", [], False),
+                    ("actor:\n  mtp_drafter:\n    enabled: false", ["--mtp-drafter", "temporal_repeat"], True),
+                ):
+                    with self.subTest(profile=profile, yaml=yaml, flags=flags):
+                        config.write_text(yaml, encoding="utf-8")
+                        rc, out = _run_cli([*args, *flags])
+                        self.assertEqual(rc, 0)
+                        plan = json.loads(out)
+                        actor = plan["actor"]
+                        self.assertEqual(actor["mtp_enabled"], enabled)
+                        self.assertEqual("--dflash" in actor["cmd"], enabled)
+                        self.assertEqual(bool(actor["dflash2_checkpoint"]), enabled)
+                        env = _merge_role_env(actor["env"])
+                        self.assertEqual("MIXED_DRAFT_CALIBRATION" in env, enabled)
+                        if enabled:
+                            self.assertTrue(DRAFTER_ENV.items() <= env.items())
+                        else:
+                            self.assertTrue(DRAFTER_ENV.keys().isdisjoint(env))
+                        self.assertIn("--dflash", plan["thinker"]["cmd"])
+                        self.assertTrue(DRAFTER_ENV.keys().isdisjoint(_merge_role_env(plan["thinker"]["env"])))
+
+    def test_drafter_override_conflicts_and_empty_checkpoint(self) -> None:
+        args = ["serve", "--dry-run", "--mtp-drafter"]
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            cli_main([*args, "temporal_repeat", "--no-temporal-repeat"])
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(_run_cli([*args, " "])[0], 2)
+            self.assertIn("temporal_repeat or a learned checkpoint path", err.getvalue())
 
     def test_ordinary_w8a8_requires_explicit_cli_opt_in(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             config = Path(td) / "prefill.yaml"
             config.write_text("actor:\n  mixed_prefill_w8a8: true\n", encoding="utf-8")
             for flags, expected in (([], "0"), (["--fast-w8a8-prefill"], "1")):
-                rc, out = _run_cli(["serve", "--profile", "ordinary", "--config", str(config), "--dry-run", *flags])
+                with patch("sys.stderr", new_callable=io.StringIO) as err:
+                    rc, out = _run_cli(["serve", "--profile", "ordinary", "--config", str(config), "--dry-run", *flags])
                 self.assertEqual(rc, 0)
                 plan = json.loads(out)
+                if flags:
+                    self.assertIn("W8A8", plan["profile_notice"])
+                    self.assertIn("Outputs may differ", err.getvalue())
+                else:
+                    self.assertIsNone(plan["profile_notice"])
                 for role in ("actor", "thinker"):
                     self.assertEqual(plan[role]["env"]["ORA_PROFILE"], "ordinary")
                     self.assertEqual(plan[role]["env"]["ORA_MIXED_PREFILL_W8A8"], expected)
@@ -130,7 +188,8 @@ class TestConfigAndCli(unittest.TestCase):
         self.assertIn("W8A8", err.getvalue())
         self.assertIn(plan["deployment_notice"], err.getvalue())
         self.assertTrue(plan["gpu_topology"]["serialized_startup_required"])
-        self.assertFalse(plan["actor"]["mtp_enabled"])
+        self.assertTrue(plan["actor"]["mtp_enabled"])
+        self.assertTrue(DRAFTER_ENV.items() <= plan["actor"]["env"].items())
         for role in ("actor", "thinker"):
             env = plan[role]["env"]
             self.assertEqual(env["ORA_PROFILE"], "oh-my-gah")
@@ -161,7 +220,7 @@ class TestConfigAndCli(unittest.TestCase):
             with patch("sys.stderr", new_callable=io.StringIO) as err:
                 rc, _ = _run_cli(["serve", "--config", str(config), "--dry-run"])
             self.assertEqual(rc, 2)
-            self.assertIn("--profile oh-my-gah", err.getvalue())
+            self.assertIn("Learned Actor drafters require --profile oh-my-gah", err.getvalue())
             rc, out = _run_cli(["doctor", "--config", str(config)])
             self.assertEqual(rc, 1)
             self.assertFalse(json.loads(out)["ready"])
@@ -227,7 +286,7 @@ class TestConfigAndCli(unittest.TestCase):
         self.assertEqual(rc_doc, 0)
         doc_json = json.loads(out_doc)
         self.assertTrue(doc_json["python_ge_3_12"])
-        self.assertEqual(doc_json["target_hardware_v0_1"], "NVIDIA GeForce RTX 5090 (sm_120a)")
+        self.assertEqual(doc_json["target_hardware"], "NVIDIA GeForce RTX 5090 (sm_120a)")
         self.assertCountEqual(doc_json["sm120_hot_kernels"], ["fp8_linear_gemm", "nvfp4_mlp_gemm_silu_quant"])
 
     def test_04_unknown_yaml_key_rejected_strictly(self) -> None:
@@ -307,6 +366,8 @@ class TestConfigAndCli(unittest.TestCase):
         )
         self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
         self.assertIn("Amazon-FAR/Ora-NVFP4", res_dry.stdout)
+        self.assertIn("Amazon-FAR/Ora-DFlash2-NVFP4", res_dry.stdout)
+        self.assertIn("Amazon-FAR/Ora-DFlash2-FP8", res_dry.stdout)
 
     def test_07_single_gpu_colocated_1plus1_plan_and_doctor(self) -> None:
         cfg_path = CONFIGS_DIR / "pair_1gpu_colocated_nvfp4.yaml"
@@ -315,9 +376,11 @@ class TestConfigAndCli(unittest.TestCase):
             rc, out = _run_cli(["serve", "--config", str(cfg_path), "--dry-run"])
         self.assertEqual(rc, 0)
         plan = json.loads(out)
-        expected_notice = "Co-located 1-GPU 1+1 Disaggregated Mode (shared GPU 0; for zero SM contention use 2x GPU)"
+        expected_notice = plan["deployment_notice"]
         self.assertEqual(plan["deployment_mode"], "colocated_1gpu_1plus1")
-        self.assertEqual(plan["deployment_notice"], expected_notice)
+        self.assertIn("GPU 0", expected_notice)
+        self.assertIn("ran out of memory on a 32 GB RTX 5090", expected_notice)
+        self.assertIn("shared-weight worker", expected_notice)
         self.assertIn(expected_notice, err_buf.getvalue())
         self.assertEqual(plan["gpu_topology"]["required_gpus"], 1)
         self.assertTrue(plan["gpu_topology"]["colocated_single_gpu"])

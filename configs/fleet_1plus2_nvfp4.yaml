@@ -26,6 +26,11 @@ actor:
   vision_graph: false
   gdn_prefill_graph: false
   opt_kernels: true
+  # Lossless, target-verified TemporalRepeat requires no learned drafter weights.
+  mtp_drafter:
+    enabled: true
+    checkpoint: temporal_repeat
+    short_block_size: 6
 
 thinker:
   enabled: true

@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 370" width="1120" height="370" role="img" aria-labelledby="title desc">
-  <title id="title">Actor and Thinker latency</title>
-  <desc id="desc">RTX 5090  ·  CUDA 13.0  ·  Lower is faster. Each row shows baseline followed by optimized.</desc>
+  <title id="title">SGLang component latency</title>
+  <desc id="desc">RTX 5090 and CUDA 13.0. Actor P95 excludes speculation. Thinker P50 uses 32-token DFlash2 decoding. Each row shows baseline followed by optimized.</desc>
   <rect width="1120" height="370" rx="18" fill="#0B1120"/>
   <g font-family="system-ui, sans-serif" fill="#F8FAFC">
-    <text x="32" y="42" font-size="24" font-weight="700">Actor and Thinker latency</text>
-    <text x="32" y="69" font-size="16" fill="#BCCCE1">RTX 5090  ·  CUDA 13.0  ·  Lower is faster</text>
+    <text x="32" y="42" font-size="24" font-weight="700">SGLang component latency</text>
+    <text x="32" y="69" font-size="16" fill="#BCCCE1">RTX 5090 · CUDA 13.0 · Actor ablation without speculation · Thinker with 32-token DFlash2</text>
     <rect x="788" y="37" width="15" height="15" rx="3" fill="#83A6DE"/>
     <text x="813" y="51" font-size="17">Baseline</text>
     <rect x="938" y="37" width="15" height="15" rx="3" fill="#34DDB5"/>

@@ -897,7 +897,7 @@ def _patch_dflash_serving_patches_module(module: Any) -> None:
 
 
 def _patch_ora_sglang_mixed_models(module: Any) -> None:
-    """Wire SM120 Split-K W8A16 decode + opt-in W8A8 prefill into `ora_sglang_mixed.models.TargetRowMethod`."""
+    """Wire SM120 Split-K W8A16 decode + profile-controlled W8A8 prefill into `ora_sglang_mixed.models.TargetRowMethod`."""
     if getattr(module, "_ora_ora_mixed_patched", False):
         return
     if not _env_flag("ORA_OPT_KERNELS"):
@@ -947,7 +947,7 @@ def _patch_ora_sglang_mixed_models(module: Any) -> None:
             x2d = x.reshape(-1, x.shape[-1])
             m = int(x2d.shape[0])
             n, k = int(layer.weight.shape[0]), int(layer.weight.shape[1])
-            # Opt-in fast W8A8 prefill (default 0 preserves lossless W8A16 parity)
+            # The resolved profile controls W8A8. W8A16 preserves the lossless prefill path.
             if m >= 64 and _env_flag("ORA_MIXED_PREFILL_W8A8", "0") and opt["quant"] is not None:
                 qx, xs = opt["quant"](x2d)
                 if n < 1024:
