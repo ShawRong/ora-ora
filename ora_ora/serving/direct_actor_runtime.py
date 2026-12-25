@@ -79,7 +79,7 @@ class DirectActorConfig:
             "ORA_MIXED_W8A8_PREFILL": w8a8,
             "ORA_ACTION_HEAD_FAST": "1",
             "ORA_ACTION_HEAD_ALL_STEPS": "1",
-            "ORA_FAST_HOST_PIPE": "1",
+            "ORA_FAST_HOST_PIPE": os.environ.get("ORA_FAST_HOST_PIPE", "1"),
         }
 
 

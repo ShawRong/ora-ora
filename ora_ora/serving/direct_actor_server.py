@@ -14,6 +14,13 @@ from ora_ora.serving.mtp_action_drafter import is_temporal_repeat
 from ora_ora.serving.overlay_hooks import install_fast_host_jpeg_hook, wrap_streaming_server_cls
 
 
+def _extract_shm_handle(obj: Any) -> ShmObservationHandle | None:
+    if isinstance(obj, ShmObservationHandle):
+        return obj
+    handle = getattr(obj, "_ora_shm_handle", None)
+    return handle if isinstance(handle, ShmObservationHandle) else None
+
+
 def _validate_shm_obs_envelope(msg: dict[str, Any], protocol_error_cls: type[Exception]) -> None:
     sid = msg.get("session_id")
     if not isinstance(sid, str) or not sid:
@@ -80,22 +87,25 @@ def install_shm_observation_hook(streaming_server_cls: Any, stream_srv_mod: Any)
                 try:
                     status = await orig_submit(self, observation, manual=manual)
                 except BaseException:
-                    if isinstance(observation, ShmObservationHandle) and not observation.released:
-                        observation.release()
+                    obs_handle = _extract_shm_handle(observation)
+                    if obs_handle is not None and not obs_handle.released:
+                        obs_handle.release()
                     raise
+                prev_handle = _extract_shm_handle(prev_pending)
                 if (
-                    isinstance(prev_pending, ShmObservationHandle)
+                    prev_handle is not None
                     and prev_pending is not getattr(self, "_pending", None)
                     and prev_pending is not observation
-                    and not prev_pending.released
+                    and not prev_handle.released
                 ):
-                    prev_pending.release()
+                    prev_handle.release()
+                obs_handle = _extract_shm_handle(observation)
                 if (
-                    isinstance(observation, ShmObservationHandle)
+                    obs_handle is not None
                     and getattr(status, "value", status) != "accepted"
-                    and not observation.released
+                    and not obs_handle.released
                 ):
-                    observation.release()
+                    obs_handle.release()
                 return status
 
             session_actor_cls.submit = _shm_safe_submit
@@ -108,18 +118,33 @@ def install_shm_observation_hook(streaming_server_cls: Any, stream_srv_mod: Any)
         if message.get("image_encoding") == "shm":
             backend = getattr(self, "_backend", None)
             receiver = getattr(backend, "shm_receiver", None)
+            effective_shapes = (
+                getattr(self.config, "camera_shapes", None) if camera_shapes is None else camera_shapes
+            )
+            norm_shapes = (
+                None
+                if effective_shapes is None
+                else tuple(tuple(int(d) for d in sh) for sh in effective_shapes)
+            )
             shm_name = message.get("shm_name")
             if receiver is None and shm_name and hasattr(backend, "attach_shm_receiver"):
-                receiver = backend.attach_shm_receiver(str(shm_name))
+                receiver = backend.attach_shm_receiver(
+                    str(shm_name),
+                    expected_camera_shapes=norm_shapes,
+                )
             if receiver is None:
                 raise protocol_error_cls("SHM observation received without an attached SHM ring")
             if shm_name and str(shm_name).lstrip("/") != receiver.spec.shm_name:
                 raise protocol_error_cls(
                     f"SHM ring name mismatch: expected {receiver.spec.shm_name!r}, got {shm_name!r}"
                 )
+            if norm_shapes is not None and receiver.spec.camera_shapes != norm_shapes:
+                raise protocol_error_cls(
+                    f"SHM camera_shapes mismatch: expected {norm_shapes!r}, got {receiver.spec.camera_shapes!r}"
+                )
             try:
                 slot_idx = int(message["shm_slot_idx"])
-                return receiver.acquire_slot(
+                handle = receiver.acquire_slot(
                     slot_idx,
                     expected_seq=message.get("observation_seq"),
                     expected_generation=message.get("shm_generation"),
@@ -131,6 +156,16 @@ def install_shm_observation_hook(streaming_server_cls: Any, stream_srv_mod: Any)
                 )
             except Exception as exc:
                 raise protocol_error_cls(f"Invalid SHM observation: {exc}") from exc
+            stream_obs_cls = getattr(stream_srv_mod, "StreamingObservation", None)
+            if stream_obs_cls is not None:
+                try:
+                    obs = handle.as_streaming_observation(stream_obs_cls)
+                    object.__setattr__(obs, "_ora_shm_handle", handle)
+                    return obs
+                except BaseException:
+                    handle.release()
+                    raise
+            return handle
         return orig_decode(self, message, camera_shapes=camera_shapes)
 
     streaming_server_cls._observation_from_message = _shm_or_ws_obs
@@ -169,14 +204,20 @@ class DirectBackend:
         self,
         shm_name: str,
         *,
+        expected_camera_shapes: Sequence[tuple[int, int, int]] | None = None,
         verify_checksum: bool | None = None,
         register_cuda_host: bool = False,
     ) -> DirectShmReceiver:
         self.detach_shm_receiver()
+        shapes = (
+            self._expected_camera_shapes
+            if expected_camera_shapes is None
+            else tuple(tuple(int(d) for d in sh) for sh in expected_camera_shapes)
+        )
         receiver = DirectShmReceiver.attach(
             shm_name,
             expected_camera_keys=self._expected_camera_keys,
-            expected_camera_shapes=self._expected_camera_shapes,
+            expected_camera_shapes=shapes,
             expected_state_dim=self._expected_state_dim,
             verify_checksum=self._verify_shm_checksum if verify_checksum is None else bool(verify_checksum),
             register_cuda_host=register_cuda_host,
@@ -227,20 +268,20 @@ class DirectBackend:
 
     async def prefill_assistant(self, prefill):
         obs = prefill.observation
-        is_shm = isinstance(obs, ShmObservationHandle)
+        shm_handle = _extract_shm_handle(obs)
         try:
             result = self.runner.prefill_opening(
                 obs, None, self.prompt if not self.runner.turn else None, prefill.reasoning
             )
             return tuple(result["token_ids"])
         finally:
-            if is_shm and not obs.released:
-                obs.release()
+            if shm_handle is not None and not shm_handle.released:
+                shm_handle.release()
 
     async def infer(self, observation):
         from ora.inference.streaming.backend import BackendActionResult, BackendDebugEvent, BackendRouteEvent, Route
 
-        is_shm = isinstance(observation, ShmObservationHandle)
+        shm_handle = _extract_shm_handle(observation)
         try:
             temperature = getattr(observation, "action_temperature", None)
             if (getattr(observation, "temperature", None) if temperature is None else temperature) not in (None, 0):
@@ -249,13 +290,13 @@ class DirectBackend:
             exact_route = want_debug and os.environ.get("ORA_DIRECT_EXACT_ROUTE_STATS", "0") == "1"
             stats = {} if exact_route else None
             prompt = self.prompt if not self.runner.turn else None
-            if is_shm:
-                result = self.runner.step_action_shm(observation, prompt=prompt, route_stats=stats)
+            if shm_handle is not None:
+                result = self.runner.step_action_shm(shm_handle, prompt=prompt, route_stats=stats)
             else:
                 result = self.runner.step_action_jpegs(observation, None, prompt=prompt, route_stats=stats)
         except BaseException:
-            if is_shm and not observation.released:
-                observation.release()
+            if shm_handle is not None and not shm_handle.released:
+                shm_handle.release()
             raise
         yield BackendRouteEvent(route=Route.ACTION, token_id=result.token_ids[0])
         yield BackendActionResult(token_ids=tuple(result.token_ids), actions=result.actions,
@@ -359,7 +400,7 @@ async def serve_actor(runner, args):
     backend = DirectBackend(
         runner,
         expected_camera_keys=serve.CAMERAS,
-        expected_camera_shapes=shapes,
+        expected_camera_shapes=None if args.max_image_tokens else shapes,
         expected_state_dim=state_dim,
         verify_shm_checksum=verify_shm_checksum,
     )

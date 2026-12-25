@@ -443,11 +443,25 @@ class TestServerAndCameraIntegration(unittest.TestCase):
             "orig",
         )
         ref = client.write_frame(_make_rgb_frame(shapes, 7), _make_state(20, 7), seq=0, episode_id="ep_ws")
-        handle = srv_inst._observation_from_message(ref.to_ws_message(session_id="sid1"))
+        ws_msg = ref.to_ws_message(session_id="sid1")
+        self.assertEqual(ws_msg["protocol_version"], 6)
+        handle = srv_inst._observation_from_message(ws_msg, camera_shapes=shapes)
         self.assertEqual(handle.seq, 0)
         self.assertEqual(client.slot_state(ref.slot_idx), ShmSlotState.IN_USE)
         handle.release()
         self.assertEqual(client.slot_state(ref.slot_idx), ShmSlotState.FREE)
+
+        # Verify dynamic camera_shapes mismatch is rejected cleanly.
+        ref_bad_shape = client.write_frame(_make_rgb_frame(shapes, 8), _make_state(20, 8), seq=1, episode_id="ep_ws")
+        with self.assertRaises(RuntimeError):
+            srv_inst._observation_from_message(
+                ref_bad_shape.to_ws_message(session_id="sid1"),
+                camera_shapes=((32, 32, 3), (32, 32, 3), (32, 32, 3)),
+            )
+        # Re-acquire with matching shapes and release so slot is clean.
+        h_ok = srv_inst._observation_from_message(ref_bad_shape.to_ws_message(session_id="sid1"), camera_shapes=shapes)
+        h_ok.release()
+        self.assertEqual(client.slot_state(ref_bad_shape.slot_idx), ShmSlotState.FREE)
 
     def test_camera_fill_pointer_stability_and_step_action_shm_release_order(self) -> None:
         shapes = ((8, 8, 3), (8, 8, 3), (8, 8, 3))
