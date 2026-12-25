@@ -38,6 +38,7 @@ class DirectActorConfig:
     verify_checksum: bool = True
     fast_w8a8_prefill: bool | None = None
     persistent_action_graph: bool = True
+    strict_bf16_vit: bool = True
     # Approximate action prefill only. Never enable for bit-exact replay.
     fp8_fp16acc_prefill: bool = False
 
@@ -72,6 +73,7 @@ class DirectActorConfig:
             "OMNI_GDN_PREFILL_GRAPH_MAX_SEQS": "1",
             "OMNI_VISION_GRAPH": "1",
             "ORA_VISION_GRAPH_FA4": "1",
+            "ORA_VIT_FP8": "0" if self.strict_bf16_vit else os.environ.get("ORA_VIT_FP8", "0"),
             "ORA_OPT_KERNELS": "1",
             "ORA_MIXED_PREFILL_W8A8": w8a8,
             "ORA_MIXED_W8A8_PREFILL": w8a8,
@@ -193,18 +195,38 @@ def _pick(logits, allowed):
 
 
 class _PackedPrefill:
-    # Tactic numbers are specific to the FlashInfer build. Use only the two
-    # unpadded, bias-free projections of this model and only during capture.
-    def __init__(self, torch, device):
-        from flashinfer.gemm.gemm_base import get_gemm_sm120_module_cutlass_fp4
+    # Prefer custom SM120 tail-balanced CuTe-DSL W4A4 prefill (bit-exact max_abs=0.0);
+    # fall back cleanly to FlashInfer CUTLASS tactic 24 if CuTe-DSL is unavailable.
+    def __init__(self, torch, device, counters: dict[str, Any] | None = None):
+        self.counters = counters
+        self._w4a4_prefill = None
+        self.kernel = None
+        self.workspace = None
+        try:
+            from ora_ora.kernels import prepare_w4a4_prefill_sm120, w4a4_prefill_sm120
 
-        self.kernel = get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
-        self.workspace = torch.empty(40 << 20, device=device, dtype=torch.uint8)
+            prepare_w4a4_prefill_sm120(
+                shapes=((_PREFILL_BUCKET, 24576, 4096), (_PREFILL_BUCKET, 4096, 12288)),
+                device=device,
+            )
+            self._w4a4_prefill = w4a4_prefill_sm120
+        except Exception:
+            from flashinfer.gemm.gemm_base import get_gemm_sm120_module_cutlass_fp4
+
+            self.kernel = get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
+            self.workspace = torch.empty(40 << 20, device=device, dtype=torch.uint8)
 
     def apply(self, layer, x, bias=None):
         if bias is not None or not isinstance(x, tuple) or len(x[0]) != _PREFILL_BUCKET:
             raise ValueError("Expected a prequantized action prefill")
         q, scales = x
+        if self._w4a4_prefill is not None:
+            if self.counters is not None:
+                self.counters["w4a4_prefill_hits"] += 1
+            return self._w4a4_prefill(
+                q, layer.weight.T, scales, layer.weight_scale_interleaved.T, layer.alpha,
+                out_dtype=layer.params_dtype,
+            )
         out = q.new_empty((_PREFILL_BUCKET, len(layer.weight)), dtype=layer.params_dtype)
         inputs = [q, layer.weight.T, scales, layer.weight_scale_interleaved.T, layer.alpha,
                   None, out, None, None, self.workspace]
@@ -242,19 +264,35 @@ class _DualProjection:
 
 class _W8A8Prefill:
     # Single-pass strict W8A8 FP8-FP16-acc prefill with periodic K-tile FP32 promotion.
-    def __init__(self, device):
-        from ora_ora.kernels import w8a8_prefill_fp16acc_sm120 as mod
+    def __init__(self, device, counters: dict[str, int] | None = None):
+        import importlib
 
-        self.mod = mod
+        self.mod = importlib.import_module("ora_ora.kernels.w8a8_prefill_fp16acc_sm120")
+        self.counters = counters
         self.mod.preallocate_buffers(max_m=_PREFILL_BUCKET, k=4096, device=device)
 
     def apply(self, layer, x, bias=None):
         if bias is not None or x.shape != (_PREFILL_BUCKET, 4096):
             raise ValueError("Unexpected W8A8 prefill bucket")
+        if self.counters is not None:
+            self.counters["w8a8_prefill_hits"] += 1
         return self.mod.w8a8_prefill_linear_fp16acc(x, layer.weight, layer.row_scale.view(-1))
 
 
-def _install_sm120_decode_kernels(resources: ExitStack) -> dict[str, bool]:
+def verify_strict_bf16_vit(visual_model: Any) -> bool:
+    """Assert that hybrid FP8 vision patches are absent on the vision encoder and its blocks."""
+    if getattr(visual_model, "_ora_hybrid_fp8", False):
+        raise RuntimeError("Hybrid FP8 vision encoder is active while strict_bf16_vit=True")
+    for idx, block in enumerate(getattr(visual_model, "blocks", ()) or ()):
+        if getattr(block, "_ora_hybrid_fp8", False):
+            raise RuntimeError(f"Hybrid FP8 vision block {idx} is active while strict_bf16_vit=True")
+    return True
+
+
+def _install_sm120_decode_kernels(
+    resources: ExitStack,
+    counters: dict[str, int] | None = None,
+) -> dict[str, bool]:
     """Wire SM120 strict-WxAx decode kernels (W4A4 M=1..8 and W8A16 single+dual) with safe fallback."""
     status = {"w4a4_decode": False, "w8a16_decode": False}
     if os.environ.get("ORA_OPT_KERNELS", "1").strip().lower() not in ("1", "true", "yes", "on"):
@@ -266,7 +304,8 @@ def _install_sm120_decode_kernels(resources: ExitStack) -> dict[str, bool]:
 
     # 1. Strict W4A4 NVFP4 small-M decode (M=1..8) across all 64 MLP projections
     try:
-        from ora_ora.kernels import w4a4_decode_sm120 as w4a4_mod
+        import importlib
+        w4a4_mod = importlib.import_module("ora_ora.kernels.w4a4_decode_sm120")
         import sglang.kernels.ops.gemm as sgl_gemm
         import sglang.srt.layers.quantization.modelopt_quant as moq
 
@@ -284,6 +323,8 @@ def _install_sm120_decode_kernels(resources: ExitStack) -> dict[str, bool]:
                 m = int(input_t.shape[0])
                 k = int(input_t.shape[1]) * 2
                 if (m == 1 and k >= 64 and k % 64 == 0) or (2 <= m <= 8 and k >= 256 and k % 256 == 0):
+                    if counters is not None:
+                        counters["w4a4_decode_hits"] += 1
                     return w4a4_mod.w4a4_decode_mm_fp4_sm120(
                         input_t, weight, input_sf, weight_sf, alpha, b_is_transposed=True
                     )
@@ -317,7 +358,8 @@ def _install_sm120_decode_kernels(resources: ExitStack) -> dict[str, bool]:
 
     # 2. Strict W8A16 FP8 decode (M=1..8) single + fused dual_qkvz_ba projections
     try:
-        from ora_ora.kernels import w8a16_decode_sm120 as w8a16_mod
+        import importlib
+        w8a16_mod = importlib.import_module("ora_ora.kernels.w8a16_decode_sm120")
         import ora_sglang_mixed.models as mixed_models
         import sglang.srt.models.qwen3_5 as q35
 
@@ -336,6 +378,8 @@ def _install_sm120_decode_kernels(resources: ExitStack) -> dict[str, bool]:
                     and self.in_proj_qkvz.weight.dtype == torch.float8_e4m3fn
                     and self.in_proj_ba.weight.dtype == torch.float8_e4m3fn
                 ):
+                    if counters is not None:
+                        counters["w8a16_decode_hits"] += 1
                     return w8a16_mod.w8a16_dual_proj_sm120(
                         hidden_states,
                         self.in_proj_qkvz.weight,
@@ -358,6 +402,8 @@ def _install_sm120_decode_kernels(resources: ExitStack) -> dict[str, bool]:
                 ):
                     x2d = x.reshape(-1, x.shape[-1])
                     if 1 <= int(x2d.shape[0]) <= 8:
+                        if counters is not None:
+                            counters["w8a16_decode_hits"] += 1
                         out = w8a16_mod.w8a16_decode_sm120(x2d, layer.weight, layer.row_scale.view(-1))
                         return out.reshape(*x.shape[:-1], int(layer.weight.shape[0]))
                 return orig_fn(self, layer, x, bias=bias)
@@ -843,13 +889,18 @@ class _FixedAction:
             decoder._host_out.copy_(actions, non_blocking=True)
 
         with ExitStack() as scope:
-            packed = flashinfer.__version__ == "0.7.2"
-            if packed:
-                self.packed = _PackedPrefill(torch, runner.device)
+            if runner.config.strict_bf16_vit:
+                runner._diag["vit_bf16_verified"] = verify_strict_bf16_vit(model.visual)
+            packed = False
+            try:
+                self.packed = _PackedPrefill(torch, runner.device, counters=runner._diag)
+                packed = True
+            except Exception:
+                packed = False
             w8a8_prefill = None
             if runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill:
                 try:
-                    w8a8_prefill = _W8A8Prefill(runner.device)
+                    w8a8_prefill = _W8A8Prefill(runner.device, counters=runner._diag)
                 except Exception:
                     w8a8_prefill = None
             for module in model.model.modules():
@@ -905,6 +956,7 @@ class _FixedAction:
         runner.suffix.defer(base + consumed, position + consumed, include_last=consumed == 4)
         runner.physical_tokens += len(self.camera.tokens) + consumed
         runner.turn += 1
+        runner._bump_diag("fixed_graph_replays")
         tokens = self.host.tolist()
         actions = runner.fsq_decoder._host_out.numpy().copy()
         return DirectStepResult(tokens, actions, (time.perf_counter() - start) * 1000,
@@ -928,6 +980,16 @@ class DirectActorRunner:
         self._blocks: dict[int, _ActionBlock] = {}
         self._closed = False
         self.gdn_ring = None
+        self._diag: dict[str, Any] = {
+            "fixed_graph_replays": 0,
+            "fixed_graph_captures": 0,
+            "generic_prefill_fallbacks": 0,
+            "w4a4_decode_hits": 0,
+            "w4a4_prefill_hits": 0,
+            "w8a16_decode_hits": 0,
+            "w8a8_prefill_hits": 0,
+            "vit_bf16_verified": False,
+        }
         self._resources = ExitStack()
         try:
             self._start()
@@ -1050,7 +1112,9 @@ class DirectActorRunner:
                 and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph")
                 and int(torch.version.cuda.split(".")[0]) >= 13):
             self._can_capture = _install_fusions(self.model_runner.model, self._resources)
-        self._sm120_decode_kernels = _install_sm120_decode_kernels(self._resources)
+        if self.config.strict_bf16_vit:
+            self._diag["vit_bf16_verified"] = verify_strict_bf16_vit(self.model_runner.model.visual)
+        self._sm120_decode_kernels = _install_sm120_decode_kernels(self._resources, counters=self._diag)
         self.worker.init_cuda_graphs()
         if getattr(self.model_runner.token_to_kv_pool, "post_capture_active", False):
             self.model_runner.post_capture_resize_kv_pool()
@@ -1264,6 +1328,7 @@ class DirectActorRunner:
                 self._discard_fixed()
             elif camera is not None:
                 self._fixed = _FixedAction(self, camera, prepared, positions, position, batches[0])
+                self._bump_diag("fixed_graph_captures")
         finally:
             for t, old in zip(live, saved, strict=True):
                 t.copy_(old)
@@ -1344,6 +1409,31 @@ class DirectActorRunner:
         self.physical_tokens += consumed
         return hits, verified
 
+    def _bump_diag(self, key: str, delta: int = 1) -> None:
+        diag = getattr(self, "_diag", None)
+        if diag is None:
+            diag = self._diag = {
+                "fixed_graph_replays": 0,
+                "fixed_graph_captures": 0,
+                "generic_prefill_fallbacks": 0,
+                "w4a4_decode_hits": 0,
+                "w4a4_prefill_hits": 0,
+                "w8a16_decode_hits": 0,
+                "w8a8_prefill_hits": 0,
+                "vit_bf16_verified": False,
+            }
+        diag[key] = diag.get(key, 0) + delta
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Return lightweight runtime counters proving persistent graph and kernel execution."""
+        return dict(getattr(self, "_diag", {}))
+
+    def _can_use_fixed_graph(self, *, prompt: Any, route_stats: Any) -> bool:
+        if not self._can_capture or prompt is not None or route_stats is not None:
+            return False
+        # Eligible after opening prefill (resident_tokens > 0) OR on turn >= 1 of standalone action sessions
+        return bool(self.resident_tokens > 0 or self.physical_tokens > 0)
+
     @_inference
     def step_action_jpegs(self, jpegs: Sequence[bytes | memoryview], state_np, *,
                           prompt=None, route_stats=None) -> DirectStepResult:
@@ -1351,7 +1441,7 @@ class DirectActorRunner:
         # Enqueue the old tail before JPEG work and before overwriting any action KV.
         self.flush_suffix()
         obs = None
-        if (self._can_capture and prompt is None and route_stats is None and self.resident_tokens
+        if (self._can_use_fixed_graph(prompt=prompt, route_stats=route_stats)
                 and self.fsq_decoder._gpu_denorm_scale is not None):
             obs = self._observation(jpegs, state_np)
             if obs.proprioception_enabled:
@@ -1370,6 +1460,7 @@ class DirectActorRunner:
             self._try_capture(obs, prepared, positions, position)
             if self._fixed is not None:
                 return self._fixed.run(self, start)
+        self._bump_diag("generic_prefill_fallbacks")
         out = self._extend(prepared, ids, positions, reserve=len(self.allowed) + 2)
         logits = out.logits_output.next_token_logits[0]
         if route_stats is not None:

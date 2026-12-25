@@ -70,7 +70,9 @@ class TestLaunch(unittest.TestCase):
         self.assertIn("/opt/models/dflash2-nvfp4", plan["thinker"]["cmd"])
         for role in (actor, plan["thinker"]):
             self.assertEqual(role["env"]["ORA_MIXED_PREFILL_W8A8"], "1")
-            self.assertTrue(all(role["env"][flag] == "1" for flag in FLAGS))
+            self.assertEqual(role["env"]["ORA_VIT_FP8"], "0")
+            self.assertEqual(role["env"]["ORA_FUSED_NORM_NVFP4"], "1")
+            self.assertEqual(role["env"]["ORA_FP8_DUAL_PASS"], "1")
         # Opting back into SGLang Actor keeps DFlash2 + short-block action skip wired
         sgl_plan = dry_run("--profile", "oh-my-gah", "--config", str(PAIR), "--actor-runner", "sglang", "--model-dir", "/opt/models")
         self.assertEqual(sgl_plan["actor"]["runner_mode"], "sglang")
@@ -117,10 +119,12 @@ class TestLaunch(unittest.TestCase):
 
     def test_profile_and_selective_opt_out(self):
         cfg = DeploymentConfig()
-        cfg.actor.vit_fp8 = False
+        self.assertFalse(cfg.actor.vit_fp8)
+        self.assertFalse(cfg.thinker.vit_fp8)
+        cfg.actor.vit_fp8 = True
         cfg.thinker.opt_kernels = False
         plan = cfg.build_launch_plan(runtime_profile="oh-my-gah")
-        self.assertEqual([plan["actor"]["env"][f] for f in FLAGS], ["0", "1", "1"])
+        self.assertEqual([plan["actor"]["env"][f] for f in FLAGS], ["1", "1", "1"])
         self.assertEqual([plan["thinker"]["env"][f] for f in FLAGS], ["0", "0", "0"])
         for switch, wanted in (("--no-fast-w8a8-prefill", "0"), ("--fast-w8a8-prefill", "1")):
             plan = dry_run("--profile", "oh-my-gah", switch, "--mtp-drafter", "temporal_repeat")
@@ -128,7 +132,9 @@ class TestLaunch(unittest.TestCase):
             self.assertIn("preview", plan["profile_notice"])
             for role in ("actor", "thinker"):
                 self.assertEqual(plan[role]["env"]["ORA_MIXED_PREFILL_W8A8"], wanted)
-                self.assertTrue(all(plan[role]["env"][f] == "1" for f in FLAGS))
+                self.assertEqual(plan[role]["env"]["ORA_VIT_FP8"], "0")
+                self.assertEqual(plan[role]["env"]["ORA_FUSED_NORM_NVFP4"], "1")
+                self.assertEqual(plan[role]["env"]["ORA_FP8_DUAL_PASS"], "1")
 
     def test_invalid_modes(self):
         for switches in (["--actor-runner", "direct_actor"], ["--mtp-drafter", "model.pt"],
@@ -156,7 +162,8 @@ class TestLaunch(unittest.TestCase):
                 self.assertEqual(terminate.call_count, count)
                 for call in launch.call_args_list:
                     self.assertTrue(call.kwargs["start_new_session"])
-                    self.assertEqual(call.kwargs["env"]["ORA_VIT_FP8"], "1")
+                    self.assertEqual(call.kwargs["env"]["ORA_VIT_FP8"], "0")
+                    self.assertEqual(call.kwargs["env"]["ORA_FUSED_NORM_NVFP4"], "1")
 
 
 class TestPreviewHooks(unittest.TestCase):

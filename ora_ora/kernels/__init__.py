@@ -28,6 +28,8 @@ _MODULE_EXPORTS: dict[str, str] = {
     "SingleGemmThreeTermNVFP4SM120": "fp8_fp16acc_sm120",
     "try_fp8_linear": "fp8_fp16acc_sm120",
     "w4a4_decode_mm_fp4_sm120": "w4a4_decode_sm120",
+    "w4a4_prefill_sm120": "w4a4_prefill_sm120",
+    "prepare_w4a4_prefill_sm120": "w4a4_prefill_sm120",
     "w8a16_decode_sm120": "w8a16_decode_sm120",
     "w8a16_dual_proj_sm120": "w8a16_decode_sm120",
     "per_token_quant_fp8_fp16safe": "w8a8_prefill_fp16acc_sm120",
@@ -42,8 +44,13 @@ def __getattr__(name: str) -> Any:
     module = _MODULE_EXPORTS.get(name)
     if module is None:
         raise AttributeError(name)
-    value = getattr(import_module(f".{module}", __name__), name)
+    mod = import_module(f".{module}", __name__)
+    value = getattr(mod, name)
     globals()[name] = value
+    # Prevent submodule binding (e.g. ora_ora.kernels.w4a4_prefill_sm120) from shadowing
+    # a same-named exported function when a sibling symbol is imported first.
+    if module in _MODULE_EXPORTS and module != name:
+        globals()[module] = getattr(mod, module)
     return value
 
 

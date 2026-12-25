@@ -46,11 +46,12 @@ from the client. Keep each robot's session, sequence and snapshot separate.
 Live DirectActor pairs and fleets require pinned_shm.
 
 ## RTX 5090 measurements
-- [DirectActor](ora_ora/serving/direct_actor_runtime.py) reached 57.07 ms P50 / 59.44 ms P95 (54.34 ms mean, 17.52 Hz;
-  48.49 ms M=5 fully-accepted median) with strict W8A8 and 70.51 ms P50 / 72.62 ms P95 (68.19 ms mean, 14.18 Hz;
-  61.47 ms M=5 fully-accepted median) with lossless W8A16 using three strict-precision SM120 kernels
-  (w4a4_decode_sm120, w8a16_decode_sm120 single+dual, w8a8_prefill_fp16acc_sm120). Both runs were 100%
-  self-deterministic across cycles (repeat=True) with 80/80 valid 51.51 MB pinned GDN snapshots.
+- [DirectActor](ora_ora/serving/direct_actor_runtime.py) reached 56.77 ms P50 / 58.88 ms P95 (54.31 ms mean, 17.61 Hz;
+  48.74 ms M=5 fully-accepted median) with strict W8A8 and 70.63 ms P50 / 72.97 ms P95 (68.47 ms mean, 14.16 Hz;
+  61.69 ms M=5 fully-accepted median) with lossless W8A16 (strict BF16 ViT, vit_fp8=false) using four strict-precision
+  SM120 kernels (w4a4_decode_sm120, w4a4_prefill_sm120, w8a16_decode_sm120 single+dual, w8a8_prefill_fp16acc_sm120).
+  Both runs were 100% self-deterministic across cycles (repeat=True), ran 100% of warm turns on the persistent CUDA
+  Graph (including standalone sessions without opening prefill), with 80/80 valid 51.51 MB pinned GDN snapshots.
   W8A8 can still differ from W8A16.
 - Shared-weight 1+1 peaked at 13.87 GiB on one 32 GB card, avoiding the two-process OOM.
   A 51.51 MB D2D copy took 0.042 ms (42 µs) with 100% SHA-256 agreement and no contamination

@@ -88,12 +88,14 @@ with the Thinker result. Poll each robot before dispatching its next plan.
 
 | [DirectActor](../../ora_ora/serving/direct_actor_runtime.py) | P50 | P95 | Mean | `M=5` Full P50 | Rate |
 |---|---:|---:|---:|---:|---:|
-| Strict W8A8 (`oh-my-gah`) | 57.07 ms | 59.44 ms | 54.34 ms | 48.49 ms | 17.52 Hz |
-| Lossless W8A16 | 70.51 ms | 72.62 ms | 68.19 ms | 61.47 ms | 14.18 Hz |
+| Strict W8A8 (`oh-my-gah`) | 56.77 ms | 58.88 ms | 54.31 ms | 48.74 ms | 17.61 Hz |
+| Lossless W8A16 | 70.63 ms | 72.97 ms | 68.47 ms | 61.69 ms | 14.16 Hz |
 
-- Both DirectActor runs were 100% self-deterministic across repeated cycles (`repeat=True`)
-  with 80/80 valid 51.51 MB pinned GDN snapshots, wiring `w4a4_decode_sm120`, `w8a16_decode_sm120`
-  (single + fused dual projection), and `w8a8_prefill_fp16acc_sm120` (under W8A8).
+- Both DirectActor runs kept strict BF16 ViT (`vit_fp8: false`), were 100% self-deterministic across
+  repeated cycles (`repeat=True`), ran 100% of warm turns on the persistent CUDA Graph (including
+  standalone sessions without opening prefill), and verified 80/80 valid 51.51 MB pinned GDN snapshots,
+  wiring `w4a4_decode_sm120`, `w4a4_prefill_sm120`, `w8a16_decode_sm120` (single + fused dual projection),
+  and `w8a8_prefill_fp16acc_sm120` (under W8A8).
   Stream syncs fell from 9.5 to 1 per turn. Check each precision against its own reference.
 - Shared-weight `1+1` avoided the two-process OOM and peaked at 13.87 GiB.
   The 51.51 MB D2D copy took 0.042 ms (42 µs). SHA-256 matched in 100% of checks,

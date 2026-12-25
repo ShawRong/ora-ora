@@ -60,17 +60,25 @@ class DirectBackend:
         temperature = observation.action_temperature
         if (observation.temperature if temperature is None else temperature) not in (None, 0):
             raise ValueError("DirectActor supports greedy action decoding only")
-        stats = {} if self.context.debug_fields else None
+        want_debug = bool(self.context.debug_fields)
+        exact_route = want_debug and os.environ.get("ORA_DIRECT_EXACT_ROUTE_STATS", "0") == "1"
+        stats = {} if exact_route else None
         result = self.runner.step_action_jpegs(
             observation, None, prompt=self.prompt if not self.runner.turn else None, route_stats=stats
         )
         yield BackendRouteEvent(route=Route.ACTION, token_id=result.token_ids[0])
         yield BackendActionResult(token_ids=tuple(result.token_ids), actions=result.actions,
                                   timing={"total_ms": result.total_ms})
-        if stats is not None:
-            yield BackendDebugEvent(fields={**stats, "server.turn_ms": result.total_ms,
-                                            "server.resident_tokens": self.runner.resident_tokens,
-                                            "server.verified_steps": result.verified_steps})
+        if want_debug:
+            diag = self.runner.diagnostics() if hasattr(self.runner, "diagnostics") else {}
+            fields = {
+                **(stats or {}),
+                "server.turn_ms": result.total_ms,
+                "server.resident_tokens": self.runner.resident_tokens,
+                "server.verified_steps": result.verified_steps,
+                **{f"server.{k}": v for k, v in diag.items()},
+            }
+            yield BackendDebugEvent(fields=fields)
 
 
 def parse_args(argv=None):

@@ -29,6 +29,11 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
 ACTOR_RUNNERS = ("sglang", "direct_actor")
 PREVIEW_KERNELS = ("vit_fp8", "fused_norm_nvfp4", "fp8_dual_pass")
+_PREVIEW_DEFAULTS: dict[str, bool] = {
+    "vit_fp8": False,
+    "fused_norm_nvfp4": True,
+    "fp8_dual_pass": True,
+}
 RUNTIME_PROFILES = ("ordinary", "oh-my-gah")
 
 PRECISION_DEFAULTS: dict[str, dict[str, str]] = {
@@ -255,7 +260,7 @@ class ActorRoleConfig:
     mixed_prefill_w8a8: bool = False
     mtp_drafter: MtpDrafterConfig = field(default_factory=MtpDrafterConfig)
     runner_mode: str = "sglang"
-    vit_fp8: bool = True
+    vit_fp8: bool = False
     fused_norm_nvfp4: bool = True
     fp8_dual_pass: bool = True
 
@@ -293,7 +298,7 @@ class ThinkerRoleConfig:
     vision_attention: str = "fa4"
     vision_graph: bool = True
     opt_kernels: bool = True
-    vit_fp8: bool = True
+    vit_fp8: bool = False
     fused_norm_nvfp4: bool = True
     fp8_dual_pass: bool = True
     max_text_tokens: int | None = None
@@ -855,7 +860,7 @@ def load_deployment_config(
 
     actor_cfg = ActorRoleConfig(
         runner_mode=act_d.get("runner_mode", "sglang"),
-        **{flag: act_d.get(flag, True) for flag in PREVIEW_KERNELS},
+        **{flag: act_d.get(flag, _PREVIEW_DEFAULTS[flag]) for flag in PREVIEW_KERNELS},
         gpu_id=int(act_d.get("gpu_id", 0)),
         host=str(act_d.get("host", "127.0.0.1")),
         port=int(act_d.get("port", 18060)),
@@ -893,7 +898,7 @@ def load_deployment_config(
 
     thinker_cfg = ThinkerRoleConfig(
         max_text_tokens=thk_d.get("max_text_tokens"),
-        **{flag: thk_d.get(flag, True) for flag in PREVIEW_KERNELS},
+        **{flag: thk_d.get(flag, _PREVIEW_DEFAULTS[flag]) for flag in PREVIEW_KERNELS},
         enabled=bool(thk_d.get("enabled", True)),
         gpu_id=int(thk_d.get("gpu_id", 1)),
         host=str(thk_d.get("host", "127.0.0.1")),

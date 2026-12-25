@@ -18,19 +18,25 @@ turn or state export.
 
 | Standalone Actor prefill | Action P50 | Action P95 | Action Mean | `M=5` Full P50 | Actor rate |
 |---|---:|---:|---:|---:|---:|
-| Strict W8A8 (`--profile oh-my-gah`) | **57.07 ms** | **59.44 ms** | **54.34 ms** | **48.49 ms** (`n=50`) | **17.52 Hz** |
-| Lossless W8A16 (`--no-fast-w8a8-prefill`) | **70.51 ms** | **72.62 ms** | **68.19 ms** | **61.47 ms** (`n=44`) | **14.18 Hz** |
+| Strict W8A8 (`--profile oh-my-gah`) | **56.77 ms** | **58.88 ms** | **54.31 ms** | **48.74 ms** (`n=50`) | **17.61 Hz** |
+| Lossless W8A16 (`--no-fast-w8a8-prefill`) | **70.63 ms** | **72.97 ms** | **68.47 ms** | **61.69 ms** (`n=44`) | **14.16 Hz** |
 
-The persistent action graph reduced stream synchronizations from **9.5 to 1 per turn** and wires
-all three v0.3.1 strict-precision SM120 kernels (`w4a4_decode_sm120`, `w8a16_decode_sm120` single +
-fused `dual_qkvz_ba`, and `w8a8_prefill_fp16acc_sm120` when W8A8 prefill is active), alongside
-CUTLASS tactic 24 packed prefill and fused normalization/NVFP4 quantization.
+The persistent action graph reduced stream synchronizations from **9.5 to 1 per turn**, keeps the
+vision encoder in **strict BF16** (`vit_fp8: false`, verified at startup and graph capture), and wires
+all four v0.3.1 strict-precision SM120 kernels (`w4a4_decode_sm120`, `w4a4_prefill_sm120`,
+`w8a16_decode_sm120` single + fused `dual_qkvz_ba`, and `w8a8_prefill_fp16acc_sm120` when W8A8 prefill
+is active) alongside fused normalization/NVFP4 quantization. Standalone action sessions without an
+opening prefill (`resident_tokens=0`) also enter the persistent action graph from turn 1 (`20/20` warm
+turns replayed on graph, `56.50 ms` warm P50), and `debug_fields=True` preserves persistent-graph replay
+via lightweight runtime diagnostics counters.
 
 | Replay verification (v0.3.1 packaged DirectActor, 2×80 turns) | W8A8 (`oh-my-gah`) | Lossless W8A16 |
 |---|---:|---:|
 | Cross-cycle self-determinism (`repeat`) | **100% (`True`)** | **100% (`True`)** |
 | Valid pinned GDN snapshots (`51,511,296` bytes, 24 layers) | **80/80** | **80/80** |
-| `w4a4_decode_sm120` + `w8a16_decode_sm120` active | **Yes** | **Yes** |
+| Strict BF16 ViT verified (`ORA_VIT_FP8=0`) | **Yes** | **Yes** |
+| Warm persistent CUDA Graph coverage (`generic_prefill_fallbacks`) | **100% (`0`)** | **100% (`0`)** |
+| `w4a4_decode_sm120` + `w4a4_prefill_sm120` + `w8a16_decode_sm120` active | **Yes** | **Yes** |
 | `w8a8_prefill_fp16acc_sm120` active | **Yes** | Off (W8A16) |
 
 W8A8 and W8A16 can produce different outputs. Both the [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml)
@@ -110,9 +116,10 @@ All kernels below passed 4-mode `compute-sanitizer` (`memcheck`, `racecheck`, `i
 | Kernel | Measurement | Verification |
 |---|---|---|
 | [Strict W4A4 NVFP4 small-M decode](../ora_ora/kernels/w4a4_decode_sm120.py) | `M=1`: 96.5% GDDR7 peak (`32.74 µs` gate\_up); `M=5`: 96.3% peak (`32.82 µs` gate\_up, `18.60 µs` down) | Bit-exact (`max_abs=0.0`, `rel_l2=0.0`, `cos=1.0`), zero workspace/atomics |
+| [Strict W4A4 NVFP4 prefill](../ora_ora/kernels/w4a4_prefill_sm120.py) | Two-phase tail-balanced CuTe-DSL (`256×128×128`), 91.32% TC active (`-2.12 ms/turn` isolated vs FlashInfer CUTLASS) | Bit-exact (`max_abs=0.0`, `rel_l2=0.0`, `cos=1.0`), 128/128 graph-captured hits |
 | [Strict W8A16 FP8 single & dual-proj decode](../ora_ora/kernels/w8a16_decode_sm120.py) | Up to 90.4% GDDR7 peak; fused `in_proj_qkvz + in_proj_ba` dual projection | `rel_l2 <= 5.7e-5`, `cos=1.00000000` vs FP64 reference |
 | [Strict W8A8 FP8-FP16-acc prefill](../ora_ora/kernels/w8a8_prefill_fp16acc_sm120.py) | **−3.63 ms/turn** across 88 Ora prefill layers (`12.33 → 8.70 ms`, 82.25% TC active) | `rel_l2 <= 0.0013`, `cos >= 0.999999` vs CUTLASS W8A8 FP32-acc |
-| [Hybrid FP8 ViT](../ora_ora/kernels/vit_fp8_sm120.py) | 18.81 → 12.75 ms (1.48×) | 86/86 frames, minimum cosine similarity 0.999085 |
+| [Hybrid FP8 ViT (opt-in, off by default)](../ora_ora/kernels/vit_fp8_sm120.py) | 18.81 → 12.75 ms (1.48×); disabled by default (`vit_fp8: false`) in v0.3.1 | 86/86 frames, minimum cosine similarity 0.999085 |
 | [Fused SiLU+AWQ+NVFP4 and GemmaRMSNorm+NVFP4](../ora_ora/kernels/fused_norm_nvfp4_sm120.py) | −1.71 ms/turn | 117/117 bit-exact checks |
 | [Zero-repack dual-pass FP8](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 12.67 ms at `M=917`, 2.20×–4.62× at `M=16..128` | Maximum relative L2 error 0.0018 |
 | [Single-GEMM three-term NVFP4](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 11.57 ms at `M=917` | — |

@@ -13,7 +13,7 @@ actor:
   precision: nvfp4
   checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
   fsq_decode_gpu: true
-  vit_fp8: true
+  vit_fp8: false
   fused_norm_nvfp4: true
   fp8_dual_pass: true
   mtp_drafter:
