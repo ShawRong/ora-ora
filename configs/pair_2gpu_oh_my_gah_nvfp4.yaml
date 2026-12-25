@@ -37,7 +37,7 @@ gdn_bridge:
 
 coordinator:
   sync_opening_think: true
-  w_wait_ms: 500.0
+  w_wait_ms: 0.0
   phase_gate:
     enabled: true
     max_stale_chunks: 8

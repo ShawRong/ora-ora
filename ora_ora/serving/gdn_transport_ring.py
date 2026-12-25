@@ -43,6 +43,9 @@ HEADER_BYTES = 4096
 GLOBAL_HEADER_OFFSET = 0
 SLOT_DESC_BASE_OFFSET = 128
 SLOT_DESC_STRIDE = 128  # 2 cachelines per slot -> zero false sharing
+SLOT_TIMING_BASE_OFFSET = 2176  # 16 slots x 8 B = 128 B (<2I: writer_copy_us, writer_hash_us)
+SLOT_TIMING_STRIDE = 8
+CHUNK_HASH_BASE_OFFSET = 2304  # 1,792 B = 224 x uint64 per-chunk SHA-256 digests inside HEADER_BYTES
 
 # Global header: 12 x uint32 = 48 bytes
 _GLOBAL_HDR_STRUCT = struct.Struct("<12I")
@@ -81,6 +84,7 @@ _OFF_WRITER_PID = 112
 _OFF_READER_EPOCH = 116
 _OFF_PAYLOAD_HASH64 = 120
 _FLAG_HAS_CHECKSUM = 1
+_FLAG_HAS_CHUNK_CHECKSUMS = 2
 
 GDN_MODE_TO_INT = {"off": 0, "correct": 1}
 INT_TO_GDN_MODE = {v: k for k, v in GDN_MODE_TO_INT.items()}
@@ -829,6 +833,8 @@ class PinnedShmGdnRing:
         self._chunk_ranges = spec.chunk_layer_ranges()
         self._chunk_byte_ranges = [spec.chunk_byte_range(k) for k in range(spec.num_chunks)]
         self._all_chunks_mask = (1 << spec.num_chunks) - 1
+        self._chunk_hash_per_slot = (HEADER_BYTES - CHUNK_HASH_BASE_OFFSET) // (spec.ring_slots * 8)
+        self._supports_chunk_checksums = spec.num_chunks <= self._chunk_hash_per_slot
 
         self.lifecycle_history: list[tuple[int, SlotState, SlotState]] = []
         self._record_history = False
@@ -886,14 +892,51 @@ class PinnedShmGdnRing:
         return self._stage_cpu_import
 
     def _compute_slot_payload_hash64(self, slot_id: int) -> int:
-        off = self._slot_payload_offset(slot_id)
-        end = off + self.spec.payload_nbytes
+        return self._compute_shm_range_hash64(slot_id, 0, self.spec.payload_nbytes)
+
+    def _compute_shm_range_hash64(self, slot_id: int, byte_off: int, nbytes: int) -> int:
+        off = self._slot_payload_offset(slot_id) + int(byte_off)
+        end = off + int(nbytes)
         mv = memoryview(self._mm)[off:end]
         try:
             digest = hashlib.sha256(mv).digest()
         finally:
             mv.release()
         return int.from_bytes(digest[:8], "little", signed=False)
+
+    @staticmethod
+    def _compute_stage_range_hash64(stage_buf: torch.Tensor, byte_off: int, nbytes: int) -> int:
+        """Hash a private CPU staging slice directly (zero TOCTOU, hot cache lines)."""
+        mv = memoryview(stage_buf.numpy())[int(byte_off) : int(byte_off) + int(nbytes)]
+        try:
+            digest = hashlib.sha256(mv).digest()
+        finally:
+            mv.release()
+        return int.from_bytes(digest[:8], "little", signed=False)
+
+    @staticmethod
+    def _combine_chunk_hashes64(chunk_hashes: list[int]) -> int:
+        packed = struct.pack(f"<{len(chunk_hashes)}Q", *chunk_hashes)
+        digest = hashlib.sha256(packed).digest()
+        return int.from_bytes(digest[:8], "little", signed=False)
+
+    def _chunk_hash_offset(self, slot_id: int, chunk_idx: int) -> int:
+        return CHUNK_HASH_BASE_OFFSET + (int(slot_id) * self.spec.num_chunks + int(chunk_idx)) * 8
+
+    def _write_chunk_hash64(self, slot_id: int, chunk_idx: int, val: int) -> None:
+        struct.pack_into("<Q", self._mm, self._chunk_hash_offset(slot_id, chunk_idx), int(val) & 0xFFFFFFFFFFFFFFFF)
+
+    def _read_chunk_hash64(self, slot_id: int, chunk_idx: int) -> int:
+        return int(struct.unpack_from("<Q", self._mm, self._chunk_hash_offset(slot_id, chunk_idx))[0])
+
+    def _write_writer_timings_us(self, slot_id: int, copy_us: int, hash_us: int) -> None:
+        off = SLOT_TIMING_BASE_OFFSET + int(slot_id) * SLOT_TIMING_STRIDE
+        struct.pack_into("<2I", self._mm, off, int(copy_us) & 0xFFFFFFFF, int(hash_us) & 0xFFFFFFFF)
+
+    def _read_writer_timings_ms(self, slot_id: int) -> tuple[float, float]:
+        off = SLOT_TIMING_BASE_OFFSET + int(slot_id) * SLOT_TIMING_STRIDE
+        copy_us, hash_us = struct.unpack_from("<2I", self._mm, off)
+        return copy_us * 1e-3, hash_us * 1e-3
 
     @staticmethod
     def _compute_mmap_base_ptr(mm: mmap.mmap) -> int:
@@ -1089,39 +1132,77 @@ class PinnedShmGdnRing:
         slot_id = int(job["slot_id"])
         buf_idx = int(job["buf_idx"])
         pipelined = bool(job["pipelined"])
+        verify_checksum = bool(job.get("verify_checksum", False))
+        use_chunk_checksums = bool(verify_checksum and pipelined and self._supports_chunk_checksums)
         stage_buf = self._ensure_export_stage()[buf_idx]
+
+        writer_copy_ns = 0
+        writer_hash_ns = 0
+        chunk_hashes: list[int] = []
 
         if self.is_cuda:
             with torch.cuda.device(self.device):
                 ev_pack = job["ev_pack"]
                 self.copy_stream_export.wait_event(ev_pack)
                 if pipelined:
+                    t_c0 = time.monotonic_ns()
                     for k, (off, nbytes) in enumerate(self._chunk_byte_ranges):
                         self._d2h_range(slot_id, stage_buf, off, nbytes)
                         self._ev_chunk_d2h[k].record(self.copy_stream_export)
+                    writer_copy_ns += time.monotonic_ns() - t_c0
                     mask = 0
-                    for k in range(self.spec.num_chunks):
+                    for k, (off, nbytes) in enumerate(self._chunk_byte_ranges):
+                        t_w0 = time.monotonic_ns()
                         self._ev_chunk_d2h[k].synchronize()
+                        writer_copy_ns += time.monotonic_ns() - t_w0
+                        if use_chunk_checksums:
+                            t_h0 = time.monotonic_ns()
+                            h_k = self._compute_shm_range_hash64(slot_id, off, nbytes)
+                            writer_hash_ns += time.monotonic_ns() - t_h0
+                            self._write_chunk_hash64(slot_id, k, h_k)
+                            chunk_hashes.append(h_k)
                         mask |= 1 << k
                         self._write_u32(slot_id, _OFF_CHUNKS_READY, mask)
                 else:
+                    t_c0 = time.monotonic_ns()
                     self._d2h_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
                     self.copy_stream_export.synchronize()
+                    writer_copy_ns += time.monotonic_ns() - t_c0
                     self._write_u32(slot_id, _OFF_CHUNKS_READY, self._all_chunks_mask)
         else:
             if pipelined:
                 mask = 0
                 for k, (off, nbytes) in enumerate(self._chunk_byte_ranges):
+                    t_c0 = time.monotonic_ns()
                     self._d2h_range(slot_id, stage_buf, off, nbytes)
+                    writer_copy_ns += time.monotonic_ns() - t_c0
+                    if use_chunk_checksums:
+                        t_h0 = time.monotonic_ns()
+                        h_k = self._compute_shm_range_hash64(slot_id, off, nbytes)
+                        writer_hash_ns += time.monotonic_ns() - t_h0
+                        self._write_chunk_hash64(slot_id, k, h_k)
+                        chunk_hashes.append(h_k)
                     mask |= 1 << k
                     self._write_u32(slot_id, _OFF_CHUNKS_READY, mask)
             else:
+                t_c0 = time.monotonic_ns()
                 self._d2h_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
+                writer_copy_ns += time.monotonic_ns() - t_c0
                 self._write_u32(slot_id, _OFF_CHUNKS_READY, self._all_chunks_mask)
 
-        if job.get("verify_checksum", False):
-            self._write_u64(slot_id, _OFF_PAYLOAD_HASH64, self._compute_slot_payload_hash64(slot_id))
+        if use_chunk_checksums:
+            t_h0 = time.monotonic_ns()
+            root_hash = self._combine_chunk_hashes64(chunk_hashes)
+            writer_hash_ns += time.monotonic_ns() - t_h0
+            self._write_u64(slot_id, _OFF_PAYLOAD_HASH64, root_hash)
+            self._write_u32(slot_id, _OFF_FLAGS, _FLAG_HAS_CHECKSUM | _FLAG_HAS_CHUNK_CHECKSUMS)
+        elif verify_checksum:
+            t_h0 = time.monotonic_ns()
+            full_hash = self._compute_slot_payload_hash64(slot_id)
+            writer_hash_ns += time.monotonic_ns() - t_h0
+            self._write_u64(slot_id, _OFF_PAYLOAD_HASH64, full_hash)
             self._write_u32(slot_id, _OFF_FLAGS, _FLAG_HAS_CHECKSUM)
+        self._write_writer_timings_us(slot_id, writer_copy_ns // 1000, writer_hash_ns // 1000)
         done_ns = time.monotonic_ns()
         self._write_u64(slot_id, _OFF_EXPORT_DONE_NS, done_ns)
         prev = self.get_slot_state(slot_id)
@@ -1145,6 +1226,7 @@ class PinnedShmGdnRing:
         start_ns: int,
         conv_norm: float,
         temp_norm: float,
+        chunk_checksums: bool = False,
         wait_free_timeout_ms: float = 500.0,
     ) -> None:
         deadline = time.perf_counter() + wait_free_timeout_ms * 1e-3
@@ -1166,7 +1248,7 @@ class PinnedShmGdnRing:
         self._write_u32(slot_id, _OFF_EPOCH, 1 if _next_ep == 0 else _next_ep)
         self._record_transition(slot_id, prev_state, SlotState.SNAPSHOTTING)
 
-        # Clear chunk flags before publishing the sequence to prevent stale reads.
+        # Clear chunk flags and per-chunk digests before publishing the sequence to prevent stale reads.
         self._write_u32(slot_id, _OFF_CHUNKS_READY, 0)
         self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, 0)
         self._write_u64(slot_id, _OFF_SOURCE_SEQ, int(source_seq))
@@ -1177,8 +1259,12 @@ class PinnedShmGdnRing:
         self._write_u64(slot_id, _OFF_EXPORT_DONE_NS, 0)
         self._write_u32(slot_id, _OFF_CHUNK_IDX, int(chunk_idx))
         self._write_u32(slot_id, _OFF_GDN_MODE, GDN_MODE_TO_INT.get(str(gdn_mode), 1))
-        self._write_u32(slot_id, _OFF_FLAGS, 0)
+        self._write_u32(slot_id, _OFF_FLAGS, _FLAG_HAS_CHUNK_CHECKSUMS if chunk_checksums else 0)
         self._write_u64(slot_id, _OFF_PAYLOAD_HASH64, 0)
+        self._write_writer_timings_us(slot_id, 0, 0)
+        if self._supports_chunk_checksums:
+            for k in range(self.spec.num_chunks):
+                self._write_chunk_hash64(slot_id, k, 0)
         struct.pack_into(
             "<2f",
             self._mm,
@@ -1223,6 +1309,8 @@ class PinnedShmGdnRing:
             c_norm = float(torch.linalg.norm(conv_pool[:, idx].detach().float()).item())
             t_norm = float(torch.linalg.norm(temp_pool[:, idx].detach().float()).item())
 
+        use_chunk_checksums = bool(verify_checksum and pipelined and self._supports_chunk_checksums)
+
         if nonblocking:
             worker = self._ensure_bg_worker()
             buf_idx = int(seq) & 1
@@ -1241,9 +1329,11 @@ class PinnedShmGdnRing:
                 start_ns=start_ns,
                 conv_norm=c_norm,
                 temp_norm=t_norm,
+                chunk_checksums=use_chunk_checksums,
             )
 
             # Pack on the Actor stream before the next turn can overwrite the state.
+            t_p0 = time.monotonic_ns()
             if self.is_cuda:
                 with torch.cuda.device(self.device):
                     stage_buf = self._ensure_export_stage()[buf_idx]
@@ -1254,6 +1344,7 @@ class PinnedShmGdnRing:
                 stage_buf = self._ensure_export_stage()[buf_idx]
                 pack_mamba_slot_to_stage(conv_pool, temp_pool, idx, stage_buf, self.spec)
                 ev_pack = None
+            writer_pack_ns = time.monotonic_ns() - t_p0
 
             self._write_u32(slot_id, _OFF_WRITER_STATE, int(SlotState.COPYING_D2H))
             self._record_transition(slot_id, SlotState.SNAPSHOTTING, SlotState.COPYING_D2H)
@@ -1280,6 +1371,10 @@ class PinnedShmGdnRing:
                 "slot_id": slot_id,
                 "export_ms": round(actor_stall_ms, 4),
                 "actor_stall_ms": round(actor_stall_ms, 4),
+                "writer_pack_ms": round(writer_pack_ns * 1e-6, 4),
+                "writer_copy_ms": 0.0,
+                "writer_hash_ms": 0.0,
+                "chunk_checksums": use_chunk_checksums,
                 "export_start_ns": start_ns,
                 "nonblocking": True,
                 "pipelined": bool(pipelined),
@@ -1291,7 +1386,7 @@ class PinnedShmGdnRing:
                 "error": None,
             }
 
-        # Synchronous export (whole-buffer or four-chunk pipelined)
+        # Synchronous export (whole-buffer or chunk-hashed pipelined)
         self._prepare_slot_for_write(
             slot_id,
             seq=seq,
@@ -1304,7 +1399,13 @@ class PinnedShmGdnRing:
             start_ns=start_ns,
             conv_norm=c_norm,
             temp_norm=t_norm,
+            chunk_checksums=use_chunk_checksums,
         )
+
+        writer_pack_ns = 0
+        writer_copy_ns = 0
+        writer_hash_ns = 0
+        chunk_hashes: list[int] = []
 
         if self.is_cuda:
             with torch.cuda.device(self.device):
@@ -1319,25 +1420,43 @@ class PinnedShmGdnRing:
                 with torch.cuda.stream(self.copy_stream_export):
                     if pipelined:
                         for k, (l0, l1) in enumerate(self._chunk_ranges):
+                            t_p0 = time.monotonic_ns()
                             pack_mamba_slot_to_stage(
                                 conv_pool, temp_pool, idx, stage_buf, self.spec,
                                 layer_start=l0, layer_count=l1 - l0,
                             )
+                            writer_pack_ns += time.monotonic_ns() - t_p0
                             off, nbytes = self._chunk_byte_ranges[k]
+                            t_c0 = time.monotonic_ns()
                             self._d2h_range(slot_id, stage_buf, off, nbytes)
                             self._ev_chunk_d2h[k].record(self.copy_stream_export)
+                            writer_copy_ns += time.monotonic_ns() - t_c0
                     else:
+                        t_p0 = time.monotonic_ns()
                         pack_mamba_slot_to_stage(conv_pool, temp_pool, idx, stage_buf, self.spec)
+                        writer_pack_ns += time.monotonic_ns() - t_p0
+                        t_c0 = time.monotonic_ns()
                         self._d2h_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
+                        writer_copy_ns += time.monotonic_ns() - t_c0
 
                 if pipelined:
                     mask = 0
-                    for k in range(self.spec.num_chunks):
+                    for k, (off, nbytes) in enumerate(self._chunk_byte_ranges):
+                        t_w0 = time.monotonic_ns()
                         self._ev_chunk_d2h[k].synchronize()
+                        writer_copy_ns += time.monotonic_ns() - t_w0
+                        if use_chunk_checksums:
+                            t_h0 = time.monotonic_ns()
+                            h_k = self._compute_shm_range_hash64(slot_id, off, nbytes)
+                            writer_hash_ns += time.monotonic_ns() - t_h0
+                            self._write_chunk_hash64(slot_id, k, h_k)
+                            chunk_hashes.append(h_k)
                         mask |= 1 << k
                         self._write_u32(slot_id, _OFF_CHUNKS_READY, mask)
                 else:
+                    t_w0 = time.monotonic_ns()
                     self.copy_stream_export.synchronize()
+                    writer_copy_ns += time.monotonic_ns() - t_w0
                     self._write_u32(slot_id, _OFF_CHUNKS_READY, self._all_chunks_mask)
         else:
             stage_buf = self._ensure_export_stage()[0]
@@ -1346,22 +1465,46 @@ class PinnedShmGdnRing:
             if pipelined:
                 mask = 0
                 for k, (l0, l1) in enumerate(self._chunk_ranges):
+                    t_p0 = time.monotonic_ns()
                     pack_mamba_slot_to_stage(
                         conv_pool, temp_pool, idx, stage_buf, self.spec,
                         layer_start=l0, layer_count=l1 - l0,
                     )
+                    writer_pack_ns += time.monotonic_ns() - t_p0
                     off, nbytes = self._chunk_byte_ranges[k]
+                    t_c0 = time.monotonic_ns()
                     self._d2h_range(slot_id, stage_buf, off, nbytes)
+                    writer_copy_ns += time.monotonic_ns() - t_c0
+                    if use_chunk_checksums:
+                        t_h0 = time.monotonic_ns()
+                        h_k = self._compute_shm_range_hash64(slot_id, off, nbytes)
+                        writer_hash_ns += time.monotonic_ns() - t_h0
+                        self._write_chunk_hash64(slot_id, k, h_k)
+                        chunk_hashes.append(h_k)
                     mask |= 1 << k
                     self._write_u32(slot_id, _OFF_CHUNKS_READY, mask)
             else:
+                t_p0 = time.monotonic_ns()
                 pack_mamba_slot_to_stage(conv_pool, temp_pool, idx, stage_buf, self.spec)
+                writer_pack_ns += time.monotonic_ns() - t_p0
+                t_c0 = time.monotonic_ns()
                 self._d2h_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
+                writer_copy_ns += time.monotonic_ns() - t_c0
                 self._write_u32(slot_id, _OFF_CHUNKS_READY, self._all_chunks_mask)
 
-        if verify_checksum:
-            self._write_u64(slot_id, _OFF_PAYLOAD_HASH64, self._compute_slot_payload_hash64(slot_id))
+        if use_chunk_checksums:
+            t_h0 = time.monotonic_ns()
+            root_hash = self._combine_chunk_hashes64(chunk_hashes)
+            writer_hash_ns += time.monotonic_ns() - t_h0
+            self._write_u64(slot_id, _OFF_PAYLOAD_HASH64, root_hash)
+            self._write_u32(slot_id, _OFF_FLAGS, _FLAG_HAS_CHECKSUM | _FLAG_HAS_CHUNK_CHECKSUMS)
+        elif verify_checksum:
+            t_h0 = time.monotonic_ns()
+            full_hash = self._compute_slot_payload_hash64(slot_id)
+            writer_hash_ns += time.monotonic_ns() - t_h0
+            self._write_u64(slot_id, _OFF_PAYLOAD_HASH64, full_hash)
             self._write_u32(slot_id, _OFF_FLAGS, _FLAG_HAS_CHECKSUM)
+        self._write_writer_timings_us(slot_id, writer_copy_ns // 1000, writer_hash_ns // 1000)
         done_ns = time.monotonic_ns()
         self._write_u64(slot_id, _OFF_EXPORT_DONE_NS, done_ns)
         self._write_u32(slot_id, _OFF_WRITER_STATE, int(SlotState.HOST_READY))
@@ -1380,6 +1523,10 @@ class PinnedShmGdnRing:
             "slot_id": slot_id,
             "export_ms": round(export_ms, 4),
             "actor_stall_ms": round(export_ms, 4),
+            "writer_pack_ms": round(writer_pack_ns * 1e-6, 4),
+            "writer_copy_ms": round(writer_copy_ns * 1e-6, 4),
+            "writer_hash_ms": round(writer_hash_ns * 1e-6, 4),
+            "chunk_checksums": use_chunk_checksums,
             "export_start_ns": start_ns,
             "export_done_ns": done_ns,
             "nonblocking": False,
@@ -1561,42 +1708,251 @@ class PinnedShmGdnRing:
             self._write_u32(slot_id, _OFF_READER_STATE, prev_r_state)
             raise
 
-        # Optional strict payload SHA-256 checksum check (requires writer HOST_READY)
-        if verify_checksum:
+        # Independent micro-timers (ns) for queue wait, reader hash, private staging copy, and live commit
+        queue_wait_ns = import_active_start_ns - import_start_ns
+        reader_hash_ns = 0
+        copy_ns = 0
+        commit_ns = 0
+        chunk_checksum_verified = False
+
+        conv_pool = mp.mamba_cache.conv[0]
+        temp_pool = mp.mamba_cache.temporal
+        stage_buf = self._ensure_import_stage()
+
+        def _abort_checksum(
+            *,
+            expected_hash64: int,
+            actual_hash64: int,
+            has_checksum_flag: bool,
+            failed_chunk: int | None = None,
+        ) -> dict[str, Any]:
+            if self.is_cuda and self.copy_stream_import is not None:
+                self.copy_stream_import.synchronize()
+            self._write_u32(slot_id, _OFF_READER_STATE, int(SlotState.FREE))
+            w_copy_ms, w_hash_ms = self._read_writer_timings_ms(slot_id)
+            out_err: dict[str, Any] = {
+                "ok": False,
+                "status": "failed_checksum_mismatch",
+                "sid": str(sid),
+                "expected_seq": expected_seq,
+                "imported_seq": int(cur_seq),
+                "slot_id": slot_id,
+                "expected_hash64": expected_hash64,
+                "actual_hash64": actual_hash64,
+                "has_checksum_flag": has_checksum_flag,
+                "import_ms": round((time.perf_counter() - t0) * 1e3, 4),
+                "writer_copy_ms": round(w_copy_ms, 4),
+                "writer_hash_ms": round(w_hash_ms, 4),
+                "reader_hash_ms": round(reader_hash_ns * 1e-6, 4),
+                "queue_wait_ms": round(queue_wait_ns * 1e-6, 4),
+                "copy_ms": round(copy_ns * 1e-6, 4),
+                "commit_ms": 0.0,
+                "transport": "pinned_shm",
+                "pin_mode": self.pin_mode,
+            }
+            if failed_chunk is not None:
+                out_err["failed_chunk"] = int(failed_chunk)
+            return out_err
+
+        initial_flags = self._read_u32(slot_id, _OFF_FLAGS)
+        use_chunk_verify = bool(
+            verify_checksum
+            and pipelined
+            and self._supports_chunk_checksums
+            and (initial_flags & _FLAG_HAS_CHUNK_CHECKSUMS) != 0
+        )
+
+        if use_chunk_verify:
+            # Pipelined incremental chunk verification + private staging H2D!
+            # Live Thinker state (conv_pool/temp_pool) is NOT touched until ALL chunks + Merkle root pass.
+            got_chunk_hashes: list[int] = []
+            done_mask = 0
+            for k, (off, nbytes) in enumerate(self._chunk_byte_ranges):
+                bit = 1 << k
+                t_w0 = time.monotonic_ns()
+                while (self._read_u32(slot_id, _OFF_CHUNKS_READY) & bit) == 0:
+                    if time.perf_counter() > deadline + 1.0:
+                        if self.is_cuda and self.copy_stream_import is not None:
+                            self.copy_stream_import.synchronize()
+                        self._write_u32(slot_id, _OFF_READER_STATE, int(SlotState.FREE))
+                        raise TimeoutError(
+                            f"Timed out waiting for chunk {k} of slot {slot_id} (seq={cur_seq})"
+                        )
+                queue_wait_ns += time.monotonic_ns() - t_w0
+
+                exp_k = self._read_chunk_hash64(slot_id, k)
+                if self.is_cuda:
+                    # Verify chunk k in SHM then enqueue private H2D staging (overlaps with writer chunk k+1)
+                    t_h0 = time.monotonic_ns()
+                    got_k = self._compute_shm_range_hash64(slot_id, off, nbytes)
+                    reader_hash_ns += time.monotonic_ns() - t_h0
+                    if got_k != exp_k:
+                        return _abort_checksum(
+                            expected_hash64=exp_k,
+                            actual_hash64=got_k,
+                            has_checksum_flag=True,
+                            failed_chunk=k,
+                        )
+                    t_c0 = time.monotonic_ns()
+                    with torch.cuda.device(self.device):
+                        self._h2d_range(slot_id, stage_buf, off, nbytes)
+                    copy_ns += time.monotonic_ns() - t_c0
+                else:
+                    # Copy chunk k into private CPU staging first, then hash private copy (zero TOCTOU!)
+                    t_c0 = time.monotonic_ns()
+                    self._h2d_range(slot_id, stage_buf, off, nbytes)
+                    copy_ns += time.monotonic_ns() - t_c0
+                    t_h0 = time.monotonic_ns()
+                    got_k = self._compute_stage_range_hash64(stage_buf, off, nbytes)
+                    reader_hash_ns += time.monotonic_ns() - t_h0
+                    if got_k != exp_k:
+                        return _abort_checksum(
+                            expected_hash64=exp_k,
+                            actual_hash64=got_k,
+                            has_checksum_flag=True,
+                            failed_chunk=k,
+                        )
+                got_chunk_hashes.append(got_k)
+                done_mask |= bit
+                self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, done_mask)
+
+            # Final complete integrity verification: wait for HOST_READY + Merkle root match before commit
+            t_w0 = time.monotonic_ns()
+            while self._read_u32(slot_id, _OFF_WRITER_STATE) != int(SlotState.HOST_READY):
+                if time.perf_counter() > deadline + 1.0:
+                    if self.is_cuda and self.copy_stream_import is not None:
+                        self.copy_stream_import.synchronize()
+                    self._write_u32(slot_id, _OFF_READER_STATE, int(SlotState.FREE))
+                    raise TimeoutError(f"Timed out waiting for HOST_READY for checksum on slot {slot_id}")
+            queue_wait_ns += time.monotonic_ns() - t_w0
+
+            flags_val = self._read_u32(slot_id, _OFF_FLAGS)
+            exp_root = self._read_u64(slot_id, _OFF_PAYLOAD_HASH64)
+            t_h0 = time.monotonic_ns()
+            got_root = self._combine_chunk_hashes64(got_chunk_hashes)
+            reader_hash_ns += time.monotonic_ns() - t_h0
+            if (flags_val & _FLAG_HAS_CHECKSUM) == 0 or exp_root != got_root:
+                return _abort_checksum(
+                    expected_hash64=exp_root,
+                    actual_hash64=got_root,
+                    has_checksum_flag=bool(flags_val & _FLAG_HAS_CHECKSUM),
+                )
+            chunk_checksum_verified = True
+
+            # Atomic commit: scatter verified private staging buffer into live Thinker MambaPool!
+            t_cm0 = time.monotonic_ns()
+            if self.is_cuda:
+                with torch.cuda.device(self.device):
+                    with torch.cuda.stream(self.copy_stream_import):
+                        unpack_stage_to_mamba_slot(stage_buf, conv_pool, temp_pool, idx, self.spec)
+                    slot_ev = self._ev_slot_h2d_done[slot_id]
+                    slot_ev.record(self.copy_stream_import)
+                    self._ev_h2d_done.record(self.copy_stream_import)
+                    torch.cuda.current_stream(self.device).wait_event(slot_ev)
+                    if sync_host:
+                        slot_ev.synchronize()
+            else:
+                unpack_stage_to_mamba_slot(stage_buf, conv_pool, temp_pool, idx, self.spec)
+            commit_ns += time.monotonic_ns() - t_cm0
+
+        elif verify_checksum:
+            # Non-pipelined or legacy writer whole-slot checksum path (still commits ONLY after verify!)
+            t_w0 = time.monotonic_ns()
             while self._read_u32(slot_id, _OFF_WRITER_STATE) != int(SlotState.HOST_READY):
                 if time.perf_counter() > deadline + 1.0:
                     self._write_u32(slot_id, _OFF_READER_STATE, int(SlotState.FREE))
                     raise TimeoutError(f"Timed out waiting for HOST_READY for checksum on slot {slot_id}")
+            queue_wait_ns += time.monotonic_ns() - t_w0
+
             flags_val = self._read_u32(slot_id, _OFF_FLAGS)
             exp_hash = self._read_u64(slot_id, _OFF_PAYLOAD_HASH64)
-            got_hash = self._compute_slot_payload_hash64(slot_id)
-            if (flags_val & _FLAG_HAS_CHECKSUM) == 0 or exp_hash != got_hash:
-                self._write_u32(slot_id, _OFF_READER_STATE, int(SlotState.FREE))
-                return {
-                    "ok": False,
-                    "status": "failed_checksum_mismatch",
-                    "sid": str(sid),
-                    "expected_seq": expected_seq,
-                    "imported_seq": int(cur_seq),
-                    "slot_id": slot_id,
-                    "expected_hash64": exp_hash,
-                    "actual_hash64": got_hash,
-                    "has_checksum_flag": bool(flags_val & _FLAG_HAS_CHECKSUM),
-                    "import_ms": round((time.perf_counter() - t0) * 1e3, 4),
-                    "transport": "pinned_shm",
-                    "pin_mode": self.pin_mode,
-                }
+            if (flags_val & _FLAG_HAS_CHECKSUM) == 0:
+                return _abort_checksum(
+                    expected_hash64=exp_hash,
+                    actual_hash64=0,
+                    has_checksum_flag=False,
+                )
 
-        conv_pool = mp.mamba_cache.conv[0]
-        temp_pool = mp.mamba_cache.temporal
+            if not self.is_cuda:
+                t_c0 = time.monotonic_ns()
+                self._h2d_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
+                copy_ns += time.monotonic_ns() - t_c0
+                if (flags_val & _FLAG_HAS_CHUNK_CHECKSUMS) != 0 and self._supports_chunk_checksums:
+                    got_chunks: list[int] = []
+                    for k, (off, nbytes) in enumerate(self._chunk_byte_ranges):
+                        t_h0 = time.monotonic_ns()
+                        h_k = self._compute_stage_range_hash64(stage_buf, off, nbytes)
+                        reader_hash_ns += time.monotonic_ns() - t_h0
+                        exp_k = self._read_chunk_hash64(slot_id, k)
+                        if h_k != exp_k:
+                            return _abort_checksum(
+                                expected_hash64=exp_k, actual_hash64=h_k, has_checksum_flag=True, failed_chunk=k
+                            )
+                        got_chunks.append(h_k)
+                    t_h0 = time.monotonic_ns()
+                    got_hash = self._combine_chunk_hashes64(got_chunks)
+                    reader_hash_ns += time.monotonic_ns() - t_h0
+                    chunk_checksum_verified = True
+                else:
+                    t_h0 = time.monotonic_ns()
+                    got_hash = self._compute_stage_range_hash64(stage_buf, 0, self.spec.payload_nbytes)
+                    reader_hash_ns += time.monotonic_ns() - t_h0
+                if exp_hash != got_hash:
+                    return _abort_checksum(
+                        expected_hash64=exp_hash, actual_hash64=got_hash, has_checksum_flag=True
+                    )
+                self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, self._all_chunks_mask)
+                t_cm0 = time.monotonic_ns()
+                unpack_stage_to_mamba_slot(stage_buf, conv_pool, temp_pool, idx, self.spec)
+                commit_ns += time.monotonic_ns() - t_cm0
+            else:
+                if (flags_val & _FLAG_HAS_CHUNK_CHECKSUMS) != 0 and self._supports_chunk_checksums:
+                    got_chunks = []
+                    for k, (off, nbytes) in enumerate(self._chunk_byte_ranges):
+                        t_h0 = time.monotonic_ns()
+                        h_k = self._compute_shm_range_hash64(slot_id, off, nbytes)
+                        reader_hash_ns += time.monotonic_ns() - t_h0
+                        exp_k = self._read_chunk_hash64(slot_id, k)
+                        if h_k != exp_k:
+                            return _abort_checksum(
+                                expected_hash64=exp_k, actual_hash64=h_k, has_checksum_flag=True, failed_chunk=k
+                            )
+                        got_chunks.append(h_k)
+                    t_h0 = time.monotonic_ns()
+                    got_hash = self._combine_chunk_hashes64(got_chunks)
+                    reader_hash_ns += time.monotonic_ns() - t_h0
+                    chunk_checksum_verified = True
+                else:
+                    t_h0 = time.monotonic_ns()
+                    got_hash = self._compute_slot_payload_hash64(slot_id)
+                    reader_hash_ns += time.monotonic_ns() - t_h0
+                if exp_hash != got_hash:
+                    return _abort_checksum(
+                        expected_hash64=exp_hash, actual_hash64=got_hash, has_checksum_flag=True
+                    )
+                with torch.cuda.device(self.device):
+                    t_c0 = time.monotonic_ns()
+                    self._h2d_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
+                    copy_ns += time.monotonic_ns() - t_c0
+                    t_cm0 = time.monotonic_ns()
+                    with torch.cuda.stream(self.copy_stream_import):
+                        unpack_stage_to_mamba_slot(stage_buf, conv_pool, temp_pool, idx, self.spec)
+                    self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, self._all_chunks_mask)
+                    slot_ev = self._ev_slot_h2d_done[slot_id]
+                    slot_ev.record(self.copy_stream_import)
+                    self._ev_h2d_done.record(self.copy_stream_import)
+                    torch.cuda.current_stream(self.device).wait_event(slot_ev)
+                    if sync_host:
+                        slot_ev.synchronize()
+                    commit_ns += time.monotonic_ns() - t_cm0
 
-        if self.is_cuda:
+        elif self.is_cuda:
             with torch.cuda.device(self.device):
-                stage_buf = self._ensure_import_stage()
                 if pipelined:
                     done_mask = 0
                     for k, (l0, l1) in enumerate(self._chunk_ranges):
                         bit = 1 << k
+                        t_w0 = time.monotonic_ns()
                         while (self._read_u32(slot_id, _OFF_CHUNKS_READY) & bit) == 0:
                             if time.perf_counter() > deadline + 1.0:
                                 # Drain queued H2D copies before the writer can reuse the slot.
@@ -1606,48 +1962,68 @@ class PinnedShmGdnRing:
                                 raise TimeoutError(
                                     f"Timed out waiting for chunk {k} of slot {slot_id} (seq={cur_seq})"
                                 )
+                        queue_wait_ns += time.monotonic_ns() - t_w0
                         off, nbytes = self._chunk_byte_ranges[k]
+                        t_c0 = time.monotonic_ns()
                         self._h2d_range(slot_id, stage_buf, off, nbytes)
+                        copy_ns += time.monotonic_ns() - t_c0
+                        t_cm0 = time.monotonic_ns()
                         with torch.cuda.stream(self.copy_stream_import):
                             unpack_stage_to_mamba_slot(
                                 stage_buf, conv_pool, temp_pool, idx, self.spec,
                                 layer_start=l0, layer_count=l1 - l0,
                             )
+                        commit_ns += time.monotonic_ns() - t_cm0
                         done_mask |= bit
                         self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, done_mask)
                 else:
+                    t_c0 = time.monotonic_ns()
                     self._h2d_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
+                    copy_ns += time.monotonic_ns() - t_c0
+                    t_cm0 = time.monotonic_ns()
                     with torch.cuda.stream(self.copy_stream_import):
                         unpack_stage_to_mamba_slot(stage_buf, conv_pool, temp_pool, idx, self.spec)
+                    commit_ns += time.monotonic_ns() - t_cm0
                     self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, self._all_chunks_mask)
 
+                t_cm0 = time.monotonic_ns()
                 slot_ev = self._ev_slot_h2d_done[slot_id]
                 slot_ev.record(self.copy_stream_import)
                 self._ev_h2d_done.record(self.copy_stream_import)
                 torch.cuda.current_stream(self.device).wait_event(slot_ev)
                 if sync_host:
                     slot_ev.synchronize()
+                commit_ns += time.monotonic_ns() - t_cm0
         else:
-            stage_buf = self._ensure_import_stage()
             if pipelined:
                 done_mask = 0
                 for k, (l0, l1) in enumerate(self._chunk_ranges):
                     bit = 1 << k
+                    t_w0 = time.monotonic_ns()
                     while (self._read_u32(slot_id, _OFF_CHUNKS_READY) & bit) == 0:
                         if time.perf_counter() > deadline + 1.0:
                             self._write_u32(slot_id, _OFF_READER_STATE, int(SlotState.FREE))
                             raise TimeoutError(f"Timed out waiting for CPU chunk {k}")
+                    queue_wait_ns += time.monotonic_ns() - t_w0
                     off, nbytes = self._chunk_byte_ranges[k]
+                    t_c0 = time.monotonic_ns()
                     self._h2d_range(slot_id, stage_buf, off, nbytes)
+                    copy_ns += time.monotonic_ns() - t_c0
+                    t_cm0 = time.monotonic_ns()
                     unpack_stage_to_mamba_slot(
                         stage_buf, conv_pool, temp_pool, idx, self.spec,
                         layer_start=l0, layer_count=l1 - l0,
                     )
+                    commit_ns += time.monotonic_ns() - t_cm0
                     done_mask |= bit
                     self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, done_mask)
             else:
+                t_c0 = time.monotonic_ns()
                 self._h2d_range(slot_id, stage_buf, 0, self.spec.payload_nbytes)
+                copy_ns += time.monotonic_ns() - t_c0
+                t_cm0 = time.monotonic_ns()
                 unpack_stage_to_mamba_slot(stage_buf, conv_pool, temp_pool, idx, self.spec)
+                commit_ns += time.monotonic_ns() - t_cm0
                 self._write_u32(slot_id, _OFF_CHUNKS_H2D_DONE, self._all_chunks_mask)
 
         import_done_ns = time.monotonic_ns()
@@ -1656,6 +2032,7 @@ class PinnedShmGdnRing:
         source_seq = self._read_u64(slot_id, _OFF_SOURCE_SEQ)
         gdn_mode_int = self._read_u32(slot_id, _OFF_GDN_MODE)
         _, temp_norm = struct.unpack_from("<2f", self._mm, self._slot_desc_offset(slot_id) + _OFF_CONV_NORM)
+        writer_copy_ms, writer_hash_ms = self._read_writer_timings_ms(slot_id)
 
         effective_sync = bool(sync_host or auto_free or (not self.is_cuda))
         if effective_sync:
@@ -1691,6 +2068,13 @@ class PinnedShmGdnRing:
             "import_ms": round(import_ms, 4),
             "import_total_with_wait_ms": round(import_total_with_wait_ms, 4),
             "trigger_to_consumable_ms": round(trigger_to_consumable_ms, 4),
+            "writer_copy_ms": round(writer_copy_ms, 4),
+            "writer_hash_ms": round(writer_hash_ms, 4),
+            "reader_hash_ms": round(reader_hash_ns * 1e-6, 4),
+            "queue_wait_ms": round(queue_wait_ns * 1e-6, 4),
+            "copy_ms": round(copy_ns * 1e-6, 4),
+            "commit_ms": round(commit_ns * 1e-6, 4),
+            "chunk_checksum_verified": chunk_checksum_verified,
             "export_start_ns": export_start_ns,
             "export_done_ns": export_done_ns,
             "import_start_ns": import_start_ns,

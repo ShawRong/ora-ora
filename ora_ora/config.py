@@ -376,7 +376,7 @@ class DeploymentConfig:
     thinker: ThinkerRoleConfig = field(default_factory=ThinkerRoleConfig)
     gdn_bridge: GdnBridgeConfig = field(default_factory=GdnBridgeConfig)
     sync_opening_think: bool = True
-    w_wait_ms: float = 500.0
+    w_wait_ms: float = 0.0
     bridge_policy: str = "hybrid_open_fresh"
     phase_gate: dict[str, Any] = field(
         default_factory=lambda: {
@@ -936,7 +936,7 @@ def load_deployment_config(
         thinker=thinker_cfg,
         gdn_bridge=gdn_cfg,
         sync_opening_think=bool(coord_d.get("sync_opening_think", True)),
-        w_wait_ms=float(coord_d.get("w_wait_ms", 500.0)),
+        w_wait_ms=float(coord_d.get("w_wait_ms", 0.0)),
         bridge_policy=str(coord_d.get("bridge_policy", "hybrid_open_fresh")),
         phase_gate=pg_d,
     )

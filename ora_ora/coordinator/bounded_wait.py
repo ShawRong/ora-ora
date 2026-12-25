@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import math
 import re
 import time
 from typing import Any, Awaitable, Callable, Sequence
@@ -66,9 +67,9 @@ def validate_asymmetric_precision_pair(actor_precision: str, thinker_precision: 
 
 @dataclass
 class CoordinatorConfig:
-    """Configuration for 1+1 Thinker+Actor bounded-wait cooperation."""
+    """Configuration for 1+1 Thinker+Actor cooperation (zero intentional mid-episode wait by default)."""
 
-    w_wait_ms: float = 500.0
+    w_wait_ms: float = 0.0
     sync_opening_think: bool = True
     bridge_policy: str = "hybrid_open_fresh"
     gdn_mode: str = "correct"
@@ -78,8 +79,8 @@ class CoordinatorConfig:
     phase_gate: PhaseGateConfig = field(default_factory=PhaseGateConfig)
 
     def __post_init__(self) -> None:
-        if self.w_wait_ms < 0:
-            raise ValueError(f"w_wait_ms must be >= 0, got {self.w_wait_ms}")
+        if not math.isfinite(self.w_wait_ms) or self.w_wait_ms < 0:
+            raise ValueError(f"w_wait_ms must be finite and >= 0, got {self.w_wait_ms}")
         if self.bridge_policy not in VALID_BRIDGES:
             raise ValueError(f"bridge_policy must be one of {VALID_BRIDGES}, got {self.bridge_policy!r}")
         validate_asymmetric_precision_pair(self.actor_precision, self.thinker_precision)
