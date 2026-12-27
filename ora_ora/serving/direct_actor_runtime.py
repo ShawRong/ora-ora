@@ -85,7 +85,7 @@ class DirectActorConfig:
             "ORA_MIXED_W8A8_PREFILL": w8a8,
             "ORA_ACTION_HEAD_FAST": "1",
             "ORA_ACTION_HEAD_ALL_STEPS": "1",
-            "ORA_FAST_HOST_PIPE": "1",
+            "ORA_FAST_HOST_PIPE": os.environ.get("ORA_FAST_HOST_PIPE", "1"),
         }
 
 
@@ -792,6 +792,7 @@ class _Camera:
 
         self.encoder = encoder
         self.shape = obs.images[0].shape
+        self.camera_keys = tuple(getattr(encoder, "_camera_keys", ()) or ())
         self.host = torch.empty((3, *self.shape), dtype=torch.uint8, pin_memory=True)
         self.images = self.host.numpy()
         self.tokens = prepared.input_ids.pin_memory()
@@ -804,6 +805,12 @@ class _Camera:
         _, self.height, self.width = map(int, grid[0])
 
     def fill(self, obs):
+        if len(self.shape) != 3 or self.shape[2] != 3:
+            return False
+        expected_keys = getattr(self, "camera_keys", ())
+        obs_keys = getattr(obs, "camera_keys", None)
+        if expected_keys and obs_keys is not None and tuple(obs_keys) != tuple(expected_keys):
+            return False
         if len(obs.images) != 3 or any(x.shape != self.shape or x.dtype != "uint8" for x in obs.images):
             return False
         text = self.encoder._state_text(obs)
@@ -811,6 +818,7 @@ class _Camera:
         if len(state) != len(self.state):
             return False
         self.state[:] = state
+        # In-place copy into self.host preserves the pinned buffer pointers captured by CUDA Graphs.
         for i, image in enumerate(obs.images):
             self.images[i] = image
         return True
@@ -1359,6 +1367,8 @@ class DirectActorRunner:
 
         if isinstance(jpegs, StreamingObservation):
             return jpegs
+        if hasattr(jpegs, "as_streaming_observation"):
+            return jpegs.as_streaming_observation(StreamingObservation)
         images = tuple(self._jpeg.map(_decode_jpeg, jpegs))
         return StreamingObservation(observation_seq=self.turn, capture_time_ns=time.time_ns(),
                                    deadline_budget_ms=5000.0, images=images, state=state)
@@ -1609,6 +1619,34 @@ class DirectActorRunner:
             self.flush_suffix()
             self._bump_diag("post_response_suffix_flushes")
         return result
+
+    def step_action_shm(self, shm_handle, *, prompt=None, route_stats=None) -> DirectStepResult:
+        """Execute one action step from a zero-copy SHM handle and release its slot after GPU consume."""
+        if self._closed:
+            raise RuntimeError("DirectActorRunner is closed")
+        if getattr(shm_handle, "released", False):
+            raise ValueError("SHM observation handle is already released")
+        completion_event = None
+        try:
+            return self.step_action_jpegs(
+                shm_handle,
+                shm_handle.state,
+                prompt=prompt,
+                route_stats=route_stats,
+            )
+        finally:
+            cuda = getattr(self._torch, "cuda", None)
+            if cuda is not None and getattr(cuda, "is_available", lambda: False)():
+                event_cls = getattr(cuda, "Event", None)
+                cur_stream = getattr(cuda, "current_stream", None)
+                if event_cls is not None and cur_stream is not None:
+                    try:
+                        event = event_cls()
+                        event.record(cur_stream())
+                        completion_event = event
+                    except Exception:
+                        completion_event = None
+            shm_handle.release(completion_event=completion_event)
 
     def export_gdn_pinned_shm(self, episode_id: str, session_id: str, seq: int) -> dict[str, Any]:
         if self.gdn_ring is None:
