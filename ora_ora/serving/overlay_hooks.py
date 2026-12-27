@@ -432,6 +432,12 @@ def import_gdn_into_slot(
                     "pin_mode": res["pin_mode"],
                     "slot_id": res["slot_id"],
                     "trigger_to_consumable_ms": res["trigger_to_consumable_ms"],
+                    "writer_hash_ms": res.get("writer_hash_ms", 0.0),
+                    "reader_hash_ms": res.get("reader_hash_ms", 0.0),
+                    "queue_wait_ms": res.get("queue_wait_ms", 0.0),
+                    "copy_ms": res.get("copy_ms", 0.0),
+                    "commit_ms": res.get("commit_ms", 0.0),
+                    "chunk_checksum_verified": bool(res.get("chunk_checksum_verified", False)),
                     **({"checksum_verified": True} if _preview_checksum() else {}),
                 },
             )
