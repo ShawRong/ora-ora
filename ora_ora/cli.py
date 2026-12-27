@@ -106,7 +106,8 @@ def _merge_role_env(role_env: dict[str, str]) -> dict[str, str]:
     env.pop("MIXED_DRAFT_CALIBRATION", None)
     # Only the resolved DirectActor pair may inherit the peer endpoint and role.
     for key in ("ORA_VISION_PEER_SOCKET", "ORA_VISION_PEER_DEADLINE_MS", "ORA_VISION_PEER_SERVER",
-                "ORA_VISION_PEER_LAYOUT", "ORA_TARGET_ROOTED_VERIFY", "ORA_HOST_TIMING_BREAKDOWN"):
+                "ORA_VISION_PEER_LAYOUT", "ORA_TARGET_ROOTED_VERIFY", "ORA_HOST_TIMING_BREAKDOWN",
+                "ORA_PREFIX_INVARIANT_GRAPH", "ORA_ACTION_TOP_K"):
         env.pop(key, None)
     for flag in PREVIEW_KERNELS:
         env.pop("ORA_" + flag.upper(), None)
@@ -150,7 +151,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 raise ValueError("Use --dry-run for the plan or run SingleGpuDualRole in your Python control loop")
             precisions = (args.precision, args.actor_precision, args.thinker_precision)
             if (args.actor_runner or args.actor_checkpoint or args.thinker_checkpoint
-                    or args.mtp_drafter is not None or args.no_temporal_repeat
+                    or args.mtp_drafter is not None or args.no_temporal_repeat or args.action_top_k is not None
                     or args.transport or args.w_wait_ms is not None or args.wait_ready
                     or any(p not in (None, "nvfp4") for p in precisions)):
                 raise ValueError("Shared NVFP4 worker accepts --model-dir and no separate server overrides")
@@ -195,7 +196,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     serve_script = _resolve_serve_script(args)
     try:
         plan = cfg.build_launch_plan(ora_serve_script=serve_script, runtime_profile=args.profile,
-                                     fast_w8a8_prefill=args.fast_w8a8_prefill)
+                                     fast_w8a8_prefill=args.fast_w8a8_prefill, action_top_k=args.action_top_k)
     except ValueError as exc:
         print(f"[ora-ora] {exc}", file=sys.stderr)
         return 2
@@ -364,6 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Disable the Actor drafter for this launch. Thinker DFlash2 stays enabled.")
     p_serve.add_argument("--transport", choices=VALID_TRANSPORTS, default=None, help="GDN StateConnector transport")
     p_serve.add_argument("--w-wait-ms", type=float, default=None, help="Mid-episode bounded wait ms (0 = pure async)")
+    p_serve.add_argument("--action-top-k", type=int, help="DirectActor sampling limit (0 disables)")
     p_serve.add_argument("--fast-w8a8-prefill", action=argparse.BooleanOptionalAction,
                          help="Opt into W8A8 NVFP4 prefill. Both ordinary and oh-my-gah default to strict lossless "
                               "W8A16 prefill; pass --fast-w8a8-prefill (or mixed_prefill_w8a8: true in oh-my-gah YAML) for W8A8.")

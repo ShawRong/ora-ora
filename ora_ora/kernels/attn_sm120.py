@@ -3,7 +3,10 @@
 """SM120 (RTX 5090 sm_120a) strict-lossless 8-layer Full-Attention fusion (lazy GPU import)."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import torch
 
 _IMPL: Any = None
 
@@ -61,6 +64,7 @@ def attn_decode_sm120(
     scale: float | None = None,
     num_splits: int | None = None,
     kv_len_hint: int | None = None,
+    kv_len_dev: torch.Tensor | None = None,
     out: Any = None,
 ) -> Any:
     """SM120 Split-KV FlashDecoding (M = 1..8) + 1-Warp Merge + Fused Output Gate."""
@@ -69,7 +73,7 @@ def attn_decode_sm120(
     return _get_impl().attn_decode_sm120(
         q, qkv, k_cache, v_cache, kv_indices, kv_indptr,
         has_gate=has_gate, causal=causal, scale=scale, num_splits=num_splits,
-        kv_len_hint=kv_len_hint, out=out,
+        kv_len_hint=kv_len_hint, kv_len_dev=kv_len_dev, out=out,
     )
 
 
@@ -85,6 +89,7 @@ def attn_prefill_sm120(
     causal: bool = True,
     scale: float | None = None,
     max_kv_len: int | None = None,
+    kv_len_dev: torch.Tensor | None = None,
     out: Any = None,
 ) -> Any:
     """SM120 8-Warp BN=64 Reverse-Causal Split-2 Prefill (M > 8) + Fused Output Gate."""
@@ -92,7 +97,7 @@ def attn_prefill_sm120(
         raise ValueError("Expected a CUDA tensor on SM120")
     return _get_impl().attn_prefill_sm120(
         q, qkv, k_cache, v_cache, kv_indices, kv_indptr,
-        has_gate=has_gate, causal=causal, scale=scale, max_kv_len=max_kv_len, out=out,
+        has_gate=has_gate, causal=causal, scale=scale, max_kv_len=max_kv_len, kv_len_dev=kv_len_dev, out=out,
     )
 
 
@@ -115,6 +120,7 @@ def attn_sm120_forward(
     mrope_axis_map: Any = None,
     num_splits: int | None = None,
     max_kv_len: int | None = None,
+    kv_len_dev: torch.Tensor | None = None,
     out: Any = None,
     reserved_skip_index: int = -1,
 ) -> Any:
@@ -124,5 +130,6 @@ def attn_sm120_forward(
     return _get_impl().attn_sm120_forward(
         qkv, q_weight, k_weight, cos_sin_cache, positions, out_loc, k_cache, v_cache, kv_indices, kv_indptr,
         eps=eps, has_gate=has_gate, causal=causal, scale=scale, mrope_axis_map=mrope_axis_map,
-        num_splits=num_splits, max_kv_len=max_kv_len, out=out, reserved_skip_index=reserved_skip_index,
+        num_splits=num_splits, max_kv_len=max_kv_len, kv_len_dev=kv_len_dev, out=out,
+        reserved_skip_index=reserved_skip_index,
     )

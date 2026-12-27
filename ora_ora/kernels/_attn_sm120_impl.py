@@ -81,16 +81,16 @@ def _load_lib() -> ctypes.CDLL:
 
         lib.launch_attn_decode_sm120.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
             ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.launch_attn_decode_sm120.restype = ctypes.c_int
 
         lib.launch_attn_prefill_sm120.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
@@ -207,6 +207,20 @@ def _auto_num_splits(kv_len_hint: int, M: int) -> int:
     if kv_len_hint <= 1344:
         return max(1, min(42, (kv_len_hint + 31) // 32))
     return max(28, min(42, (kv_len_hint + 63) // 64))
+
+
+# A replayable launch uses the entire index table as capacity. Never read the live length on the host.
+def _kv_capacity(kv_indices: torch.Tensor, kv_len_dev: torch.Tensor | None, hint: int | None) -> int:
+    if kv_len_dev is None:
+        return int(hint) if hint is not None else kv_indices.numel()
+    if (not isinstance(kv_len_dev, torch.Tensor) or not kv_len_dev.is_cuda
+            or kv_len_dev.device != kv_indices.device or kv_len_dev.dtype != torch.int32
+            or kv_len_dev.shape != (1,) or not kv_len_dev.is_contiguous()):
+        raise ValueError("kv_len_dev must be a one-element CUDA int32 vector on the KV device")
+    capacity = kv_indices.numel()
+    if not 0 < capacity <= (1 << 31) - 64:
+        raise ValueError("KV capacity must fit int32 tile arithmetic")
+    return capacity
 
 
 def fused_qknorm_mrope_kvappend_sm120(
@@ -340,6 +354,7 @@ def attn_decode_sm120(
     scale: Optional[float] = None,
     num_splits: Optional[int] = None,
     kv_len_hint: Optional[int] = None,
+    kv_len_dev: torch.Tensor | None = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Decode/Verify (M = 1..8): SM120 Split-KV FlashDecoding + 1-Warp Merge + Fused Output Gate."""
@@ -385,23 +400,25 @@ def attn_decode_sm120(
         if has_gate and _tensors_overlap(out, qkv):
             raise ValueError("out must not overlap qkv when has_gate=True")
 
+    hint = _kv_capacity(kv_indices, kv_len_dev, kv_len_hint)
     if M == 0:
         return out
 
-    hint = int(kv_len_hint) if kv_len_hint is not None else int(kv_indices.numel())
     S = int(num_splits) if num_splits is not None else _auto_num_splits(hint, M)
     if S < 1 or S > MAX_DECODE_SPLITS:
         raise ValueError(f"num_splits must be in [1, {MAX_DECODE_SPLITS}], got {S}")
     sc = float(scale) if scale is not None else (HEAD_DIM ** -0.5)
 
-    ws = get_scratch(dev, need_m=max(M, 8), need_kv=max(hint, 64))
+    # Decode reads paged KV directly and only needs the fixed-size split buffers.
+    ws = get_scratch(dev, need_m=max(M, 8), need_kv=64 if kv_len_dev is not None else max(hint, 64))
     lib = _load_lib()
     stream = torch.cuda.current_stream(dev).cuda_stream
     rc = lib.launch_attn_decode_sm120(
         q.data_ptr(), qkv_ptr, k_cache.data_ptr(), v_cache.data_ptr(),
-        kv_indices.data_ptr(), kv_indptr.data_ptr(), out.data_ptr(),
+        kv_indices.data_ptr(), kv_indptr.data_ptr(), kv_len_dev.data_ptr() if kv_len_dev is not None else 0,
+        out.data_ptr(),
         ws.dec_po.data_ptr(), ws.dec_pm.data_ptr(), ws.dec_pl.data_ptr(),
-        M, qkv_stride, k_stride, S, sc, int(has_gate), int(causal), stream,
+        M, kv_indices.numel(), qkv_stride, k_stride, S, sc, int(has_gate), int(causal), stream,
     )
     if rc != 0:
         raise RuntimeError(f"launch_attn_decode_sm120 failed with CUDA error {rc}")
@@ -420,6 +437,7 @@ def attn_prefill_sm120(
     causal: bool = True,
     scale: Optional[float] = None,
     max_kv_len: Optional[int] = None,
+    kv_len_dev: torch.Tensor | None = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Prefill (M > 8): SM120 8-Warp BN=64 Reverse-Causal Split-2 Prefill + Fused Gate."""
@@ -463,17 +481,18 @@ def attn_prefill_sm120(
         if has_gate and _tensors_overlap(out, qkv):
             raise ValueError("out must not overlap qkv when has_gate=True")
 
+    kv_max = _kv_capacity(kv_indices, kv_len_dev, max_kv_len)
     if M == 0:
         return out
 
-    kv_max = int(max_kv_len) if max_kv_len is not None else int(kv_indices.numel())
     sc = float(scale) if scale is not None else (HEAD_DIM ** -0.5)
     ws = get_scratch(dev, need_m=M, need_kv=max(kv_max, 1))
     lib = _load_lib()
     stream = torch.cuda.current_stream(dev).cuda_stream
     rc = lib.launch_attn_prefill_sm120(
         q.data_ptr(), qkv_ptr, k_cache.data_ptr(), v_cache.data_ptr(),
-        kv_indices.data_ptr(), kv_indptr.data_ptr(), out.data_ptr(),
+        kv_indices.data_ptr(), kv_indptr.data_ptr(), kv_len_dev.data_ptr() if kv_len_dev is not None else 0,
+        out.data_ptr(),
         ws.k_f16.data_ptr(), ws.v_f16.data_ptr(),
         ws.pref_po.data_ptr(), ws.pref_pm.data_ptr(), ws.pref_pl.data_ptr(),
         M, kv_max, qkv_stride, k_stride, sc, int(has_gate), int(causal), stream,
@@ -502,6 +521,7 @@ def attn_sm120_forward(
     mrope_axis_map: Optional[torch.Tensor] = None,
     num_splits: Optional[int] = None,
     max_kv_len: Optional[int] = None,
+    kv_len_dev: torch.Tensor | None = None,
     out: Optional[torch.Tensor] = None,
     reserved_skip_index: int = -1,
 ) -> torch.Tensor:
@@ -533,11 +553,12 @@ def attn_sm120_forward(
             raise ValueError(f"out must be contiguous ({M}, {HQ}, {HEAD_DIM}), got {tuple(out.shape)}")
         if has_gate and _tensors_overlap(out, qkv):
             raise ValueError("out must not overlap qkv when has_gate=True")
+    kv_hint = _kv_capacity(kv_indices, kv_len_dev, max_kv_len)
     if M == 0:
         return out
 
-    kv_hint = int(max_kv_len) if max_kv_len is not None else int(kv_indices.numel())
-    ws = get_scratch(dev, need_m=M, need_kv=max(kv_hint, 1))
+    need_kv = 64 if kv_len_dev is not None and M <= MAX_DECODE_M else max(kv_hint, 1)
+    ws = get_scratch(dev, need_m=M, need_kv=need_kv)
     q_view = ws.q_buf[:M]
 
     fused_qknorm_mrope_kvappend_sm120(
@@ -549,9 +570,9 @@ def attn_sm120_forward(
         return attn_decode_sm120(
             q_view, qkv if has_gate else None, k_cache, v_cache, kv_indices, kv_indptr,
             has_gate=has_gate, causal=causal, scale=scale, num_splits=num_splits,
-            kv_len_hint=kv_hint, out=out,
+            kv_len_hint=kv_hint, kv_len_dev=kv_len_dev, out=out,
         )
     return attn_prefill_sm120(
         q_view, qkv if has_gate else None, k_cache, v_cache, kv_indices, kv_indptr,
-        has_gate=has_gate, causal=causal, scale=scale, max_kv_len=kv_hint, out=out,
+        has_gate=has_gate, causal=causal, scale=scale, max_kv_len=kv_hint, kv_len_dev=kv_len_dev, out=out,
     )

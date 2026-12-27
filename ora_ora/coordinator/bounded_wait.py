@@ -77,13 +77,23 @@ class CoordinatorConfig:
     thinker_precision: str = "nvfp4"
     max_thought_chars: int = 2400
     phase_gate: PhaseGateConfig = field(default_factory=PhaseGateConfig)
+    max_idle_chunks: int = 0
+    guard_fire_replan_thresh: int = 0
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.w_wait_ms) or self.w_wait_ms < 0:
             raise ValueError(f"w_wait_ms must be finite and >= 0, got {self.w_wait_ms}")
         if self.bridge_policy not in VALID_BRIDGES:
             raise ValueError(f"bridge_policy must be one of {VALID_BRIDGES}, got {self.bridge_policy!r}")
+        for name in ("max_idle_chunks", "guard_fire_replan_thresh"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
         validate_asymmetric_precision_pair(self.actor_precision, self.thinker_precision)
+
+    def recovery_due(self, *, chunks_since_last_replan: int, guard_fires: int = 0) -> bool:
+        return (0 < self.max_idle_chunks <= chunks_since_last_replan
+                or 0 < self.guard_fire_replan_thresh <= guard_fires)
 
 
 @dataclass
@@ -132,12 +142,32 @@ class BoundedWaitCoordinator:
         self._inflight_task: asyncio.Task[str] | None = None
         self._inflight_meta: dict[str, Any] | None = None
         self._pending_thought: PendingThought | None = None
+        self._guard_fires = 0
+        self._mark_replan(0)
         self.history: list[TriggerOutcome] = []
         self.dropped_thoughts: list[tuple[PendingThought, PhaseGateDecision]] = []
 
     @property
     def precision_info(self) -> dict[str, Any]:
         return dict(self._precision_info)
+
+    def _mark_replan(self, chunk: int) -> None:
+        self._last_replan_chunk = chunk
+        self._guard_baseline = self._guard_fires
+
+    # Poll pending work first. The guard counter is cumulative within the episode,
+    # so repeated observations and gaps in debug reporting cannot double-count fires.
+    def should_replan(
+        self, *, curr_chunk: int, want_think: bool = False, guard_fires: int | None = None
+    ) -> bool:
+        if guard_fires is not None:
+            self._guard_fires = max(self._guard_fires, guard_fires)
+        if self._inflight_task is not None or self._pending_thought is not None:
+            return False
+        return want_think or self.config.recovery_due(
+            chunks_since_last_replan=curr_chunk - self._last_replan_chunk,
+            guard_fires=self._guard_fires - self._guard_baseline,
+        )
 
     def select_downward_author(self, *, is_opening: bool) -> str:
         """Select downward `assistant_prefill` author according to `bridge_policy`."""
@@ -163,6 +193,8 @@ class BoundedWaitCoordinator:
         think_fn: Callable[[dict[str, Any]], Awaitable[str]],
     ) -> tuple[TriggerOutcome, PrefillInjection | None]:
         """Run Opening Sync-0 (`chunk_idx == 0`, `gdn_mode="off"`, `fresh_obs`)."""
+        self._guard_fires = 0
+        self._mark_replan(0)
         seq = self._next_seq()
         t0 = time.perf_counter()
         raw_thought = await think_fn(
@@ -248,6 +280,7 @@ class BoundedWaitCoordinator:
             "thinker_precision": self.config.thinker_precision,
         }
         task = asyncio.create_task(think_fn(req_ctx))
+        self._mark_replan(trigger_chunk)
         self._inflight_task = task
         self._inflight_meta = {
             "seq": seq,
@@ -357,6 +390,7 @@ class BoundedWaitCoordinator:
         )
         if decision.action == "inject":
             self._pending_thought = None
+            self._mark_replan(curr_chunk)
             author = self.select_downward_author(is_opening=pending.is_opening)
             self._num_injections += 1
             return PrefillInjection(

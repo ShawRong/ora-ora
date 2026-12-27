@@ -93,7 +93,7 @@ ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yam
 
 ### Optional DirectActor experiments
 
-All three options are off by default. Use the two-GPU preview with matching vision weights
+These experiments are off by default. Use the two-GPU preview with matching vision weights
 for camera sharing. If the overlay predates this feature, reinstall it from the saved backups
 with `ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --force` before starting either role.
 
@@ -112,6 +112,41 @@ During a replan the Actor skips dispatch until the scheduler is idle.
 Check `vision_peer_offloads` and `vision_peer_fallbacks` for outcomes. The latter includes
 `vision_peer_busy_skips`. Index `verify_accept_hist` by the accepted prefix length, including zero.
 `rooted_verify_hits` counts verified turns whose first token changed.
+
+### Replans and action sampling
+
+Use `ORA_PREFIX_INVARIANT_GRAPH=1` or `actor.prefix_invariant_graph: true` to reuse a
+captured action graph across plan injections. This requires full SM120 attention coverage,
+the same stream and image token count, and space for the observation plus seven rows.
+Check that `prefix_invariant_reuses` rises while `fixed_graph_captures` stays steady.
+An incompatible graph is discarded. If the next turn cannot fit, the static context
+limit still applies. This option awaits live GPU acceptance.
+
+Set `--action-top-k 25`, `ORA_ACTION_TOP_K=25`, or `actor.action_top_k: 25` to limit
+positive-temperature sampling after repeat suppression. The CLI takes precedence over
+the environment and YAML. Zero disables truncation. Slot zero and zero-temperature
+actions keep greedy selection.
+
+For a pair, set `coordinator.max_idle_chunks` or `coordinator.guard_fire_replan_thresh`
+to a positive integer in YAML. Both default to zero. Create a `BoundedWaitCoordinator`
+from `deployment.coordinator_config()` for each episode. Poll pending prefills before
+the next observation, then use the Actor's debug fields after each completed chunk.
+
+```python
+if coordinator.should_replan(
+    curr_chunk=completed_chunks,
+    want_think=fields.get("server.want_think", False),
+    guard_fires=fields.get("server.episode_guard_fires"),
+):
+    outcome, injection = await coordinator.dispatch_mid_episode(
+        session_id=session_id, trigger_chunk=completed_chunks, trigger_state=state,
+        gdn_payload=gdn_payload, think_fn=think_fn,
+    )
+```
+
+Either threshold can request a plan when the native signal is quiet. Dispatch and
+acceptance of a late plan restart the counters. An outstanding or deferred plan
+blocks another request until polling resolves it.
 
 ## State transfer and deployment options
 

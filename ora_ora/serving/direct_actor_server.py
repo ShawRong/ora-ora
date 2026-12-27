@@ -379,7 +379,7 @@ class DirectBackend:
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Serve one greedy NVFP4 action session")
+    parser = argparse.ArgumentParser(description="Serve one NVFP4 action session")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18060)
@@ -389,6 +389,8 @@ def parse_args(argv=None):
     parser.add_argument("--max-context-tokens", type=int, default=8192)
     parser.add_argument("--max-image-tokens", type=int, default=4096)
     parser.add_argument("--max-text-tokens", type=int, default=2048)
+    parser.add_argument("--action-top-k", type=int, default=os.environ.get("ORA_ACTION_TOP_K", "0"),
+                        help="Limit positive-temperature action sampling to this many tokens (0 disables)")
     parser.add_argument("--shm-obs-ring", default=None)
     parser.add_argument("--shm-obs-verify-checksum", action="store_true")
     return parser.parse_args(argv)
@@ -473,6 +475,8 @@ def main(runner_cls, config_cls):
         vit_w16a16=os.environ.get("ORA_VIT_W16A16", "1") == "1",
         verify_width=int(os.environ.get("ORA_VERIFY_WIDTH", "4")),
         target_rooted_verify=os.environ.get("ORA_TARGET_ROOTED_VERIFY") == "1",
+        prefix_invariant_graph=os.environ.get("ORA_PREFIX_INVARIANT_GRAPH") == "1",
+        action_top_k=int(getattr(args, "action_top_k", os.environ.get("ORA_ACTION_TOP_K", "0"))),
         vision_peer_socket=os.environ.get("ORA_VISION_PEER_SOCKET") or None,
         vision_peer_deadline_ms=float(os.environ.get("ORA_VISION_PEER_DEADLINE_MS", DEFAULT_VISION_PEER_DEADLINE_MS)),
         post_response_suffix=os.environ.get("ORA_POST_RESPONSE_SUFFIX", "1") == "1",

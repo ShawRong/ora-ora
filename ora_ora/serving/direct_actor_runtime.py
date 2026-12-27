@@ -56,11 +56,16 @@ class DirectActorConfig:
     vision_peer_socket: str | Path | None = None
     vision_peer_deadline_ms: float = DEFAULT_VISION_PEER_DEADLINE_MS
     target_rooted_verify: bool = False
+    prefix_invariant_graph: bool = False
+    action_top_k: int = 0
 
     def __post_init__(self) -> None:
         validate_peer_deadline(self.vision_peer_deadline_ms)
-        if not isinstance(self.target_rooted_verify, bool):
-            raise ValueError("target_rooted_verify must be a boolean")
+        for name in ("target_rooted_verify", "prefix_invariant_graph"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+        if type(self.action_top_k) is not int or self.action_top_k < 0:
+            raise ValueError("action_top_k must be a non-negative integer")
         if self.profile not in ("ordinary", "oh-my-gah"):
             raise ValueError("Unknown DirectActor profile")
         if self.max_context_tokens < 8:
@@ -111,6 +116,10 @@ class DirectActorConfig:
             env["ORA_VISION_PEER_DEADLINE_MS"] = str(self.vision_peer_deadline_ms)
         if self.target_rooted_verify:
             env["ORA_TARGET_ROOTED_VERIFY"] = "1"
+        if self.prefix_invariant_graph:
+            env["ORA_PREFIX_INVARIANT_GRAPH"] = "1"
+        if self.action_top_k:
+            env["ORA_ACTION_TOP_K"] = str(self.action_top_k)
         return env
 
 
@@ -243,20 +252,36 @@ def _pick_slot(logits, allowed, slot_idx: int, runner):
     scores = logits.index_select(0, allowed)
     torch = runner._torch
     scores_f = scores.float()
-    if slot_idx > 0:
-        # argmax(scores + T * gumbel) == argmax(scores / T + gumbel) for T > 0, and exact greedy at T == 0.
-        scores_f = scores_f + runner._guard_gumbel[slot_idx] * runner._guard_temp
     guard_slot = runner._guard_slot[0]
     prev_tok = runner._guard_prev[slot_idx]
     active = guard_slot == slot_idx
     if slot_idx > 0:
         active = active & (runner.tokens[:slot_idx] == runner._guard_prev[:slot_idx]).all()
-    top_idx = scores_f.argmax().reshape(1)
+    k = runner.config.action_top_k
+    if k:
+        active = active & ((allowed != prev_tok) & (scores_f > -torch.inf)).any()
+    if slot_idx > 0 and 0 < k < len(allowed):
+        # Use the same draws for guard diagnostics and the replacement. Select by index
+        # so even tied logits admit exactly k candidates and masked rows stay excluded.
+        masked = scores_f.masked_fill(active & (allowed == prev_tok), -torch.inf)
+        rows = torch.stack((scores_f, masked))
+        values, indices = rows.topk(k, dim=1, sorted=False)
+        noise = runner._guard_gumbel[slot_idx].expand_as(rows).gather(1, indices)
+        # Fewer than k valid entries leave -inf padding. Keep it excluded even for extreme draws.
+        noisy = (values + noise * runner._guard_temp).masked_fill_(values == -torch.inf, -torch.inf)
+        sampled = indices.gather(1, noisy.argmax(1, keepdim=True)).flatten()
+        # Temperature changes between replays. Greedy ties follow the original allowed order.
+        choices = torch.where(runner._guard_temp > 0, sampled, rows.argmax(1))
+        top_idx, best = choices[:1], choices[1:]
+    else:
+        if slot_idx > 0:
+            scores_f = scores_f + runner._guard_gumbel[slot_idx] * runner._guard_temp
+        top_idx = scores_f.argmax().reshape(1)
+        masked = torch.where(active & (allowed == prev_tok), torch.full_like(scores_f, -torch.inf), scores_f)
+        best = masked.argmax().reshape(1)
     top_tok = allowed.index_select(0, top_idx)[0]
     hit = active & (top_tok == prev_tok)
     runner._guard_fired[0] = runner._guard_fired[0] | hit.long()
-    masked = torch.where(active & (allowed == prev_tok), torch.full_like(scores_f, -torch.inf), scores_f)
-    best = masked.argmax().reshape(1)
     return allowed.index_select(0, best)
 
 
@@ -557,8 +582,10 @@ def _install_sm120_gdn_kernels(
         prefill_out = torch.zeros((_PREFILL_BUCKET, 4096), dtype=torch.bfloat16, device=runner.device)
 
         layer_params: dict[int, tuple[Any, ...]] = {}
+        gdn_layers = 0
         for mod in runner.model_runner.model.modules():
             if isinstance(mod, q35.Qwen3_5GatedDeltaNet):
+                gdn_layers += 1
                 if (mod.num_k_heads // mod.attn_tp_size != 16
                         or mod.num_v_heads // mod.attn_tp_size != 32
                         or mod.head_k_dim != 128 or mod.head_v_dim != 128):
@@ -647,6 +674,7 @@ def _install_sm120_gdn_kernels(
         resources.callback(setattr, q35.Qwen3_5GatedDeltaNet, "forward", orig_forward)
         q35.Qwen3_5GatedDeltaNet.forward = _hooked_gdn_forward
         runner._gdn_sm120_refs = (cache_idx, has_init_true, prefill_out, layer_params)
+        runner._sm120_gdn_complete = len(layer_params) == gdn_layers
         return True
     except Exception:
         return False
@@ -674,7 +702,8 @@ def _install_sm120_attn_kernels(
         attn_mod.preallocate_attn_sm120(
             device=runner.device,
             max_m=max(1024, _PREFILL_BUCKET),
-            max_kv=min(max(4096, runner.config.max_context_tokens), 8192),
+            max_kv=(runner.config.max_context_tokens if runner.config.prefix_invariant_graph
+                    else min(max(4096, runner.config.max_context_tokens), 8192)),
         )
         kv_i32 = runner._kv.to(dtype=torch.int32).contiguous()
         prefill_out = torch.zeros((_PREFILL_BUCKET, 4096), dtype=torch.bfloat16, device=runner.device)
@@ -689,8 +718,10 @@ def _install_sm120_attn_kernels(
 
         layer_params: dict[int, tuple[Any, ...]] = {}
         kv_pool = runner.model_runner.token_to_kv_pool
+        attn_layers = 0
         for mod in runner.model_runner.model.modules():
             if isinstance(mod, q35.Qwen3_5AttentionDecoderLayer):
+                attn_layers += 1
                 if (mod.num_heads != 16 or mod.num_kv_heads != 4 or mod.head_dim != 256
                         or int(getattr(mod.rotary_emb, "rotary_dim", 0)) != 64):
                     continue
@@ -720,68 +751,50 @@ def _install_sm120_attn_kernels(
             k_cache, v_cache, q_w, k_w, cos_sin, axis_map, eps, scaling, has_gate = params
             hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
 
-            # 1. Fixed-bucket action prefill (917 live rows inside 928 padded bucket)
-            if getattr(runner, "_in_fixed_prefill", False) and hs.ndim == 2 and hs.shape[0] == _PREFILL_BUCKET:
-                qkv, _ = self.qkv_proj(hidden_states)
-                base = runner.resident_tokens + _LIVE_ROWS
-                out_loc = kv_i32[runner.resident_tokens : base]
-                pos_live = positions[:, :_LIVE_ROWS] if positions.ndim == 2 else positions[:_LIVE_ROWS]
-                attn_mod.attn_sm120_forward(
-                    qkv[:_LIVE_ROWS], q_w, k_w, cos_sin, pos_live, out_loc, k_cache, v_cache,
-                    kv_i32[:base], _get_indptr(base),
-                    eps=eps, has_gate=has_gate, causal=True, scale=scaling,
-                    mrope_axis_map=(axis_map if pos_live.ndim == 2 else None),
-                    max_kv_len=base, out=prefill_out[:_LIVE_ROWS].view(_LIVE_ROWS, 16, 256),
-                    reserved_skip_index=0,
-                )
-                if counters is not None:
-                    counters["attn_sm120_hits"] = counters.get("attn_sm120_hits", 0) + 1
-                    counters["attn_sm120_prefill_hits"] = counters.get("attn_sm120_prefill_hits", 0) + 1
-                return self.o_proj(prefill_out)[0]
-
-            # 2. Captured _ActionBlock (suffix width=2/3 or verify width=4/5 in ONE causal launch!)
-            active_block = getattr(runner, "_active_action_block", None)
-            if active_block is not None and hs.ndim == 2 and 1 <= hs.shape[0] <= 8:
-                qkv, _ = self.qkv_proj(hidden_states)
+            active_block = runner._active_action_block
+            prefill = runner._in_fixed_prefill and hs.ndim == 2 and hs.shape[0] == _PREFILL_BUCKET
+            if prefill:
+                width = _LIVE_ROWS
+                kv_len = runner.resident_tokens + width
+            elif active_block is not None and hs.ndim == 2 and 1 <= hs.shape[0] <= 8:
                 width = int(hs.shape[0])
-                base = active_block.key[0]
-                kv_len = base + width
-                out_loc = kv_i32[base:kv_len]
-                pos_in = positions[:, :width] if positions.ndim == 2 else positions[:width]
-                attn_out = attn_mod.attn_sm120_forward(
-                    qkv, q_w, k_w, cos_sin, pos_in, out_loc, k_cache, v_cache,
-                    kv_i32[:kv_len], _get_indptr(kv_len),
-                    eps=eps, has_gate=has_gate, causal=True, scale=scaling,
-                    mrope_axis_map=(axis_map if pos_in.ndim == 2 else None),
-                    max_kv_len=kv_len, reserved_skip_index=0,
-                )
-                if counters is not None:
-                    counters["attn_sm120_hits"] = counters.get("attn_sm120_hits", 0) + 1
-                    counters["attn_sm120_decode_hits"] = counters.get("attn_sm120_decode_hits", 0) + 1
-                return self.o_proj(attn_out.reshape(width, 4096))[0]
-
-            # 3. Single-token decode M=1
-            if hs.ndim == 2 and hs.shape[0] == 1 and forward_batch.forward_mode.is_decode():
-                qkv, _ = self.qkv_proj(hidden_states)
+                kv_len = active_block.key[0] + width
+            elif hs.ndim == 2 and hs.shape[0] == 1 and forward_batch.forward_mode.is_decode():
+                width = 1
                 kv_len = int(forward_batch.seq_lens_cpu[0])
-                out_loc = forward_batch.out_cache_loc[:1]
-                attn_out = attn_mod.attn_sm120_forward(
-                    qkv, q_w, k_w, cos_sin, positions, out_loc, k_cache, v_cache,
-                    kv_i32[:kv_len], _get_indptr(kv_len),
-                    eps=eps, has_gate=has_gate, causal=True, scale=scaling,
-                    mrope_axis_map=(axis_map if positions.ndim == 2 else None),
-                    max_kv_len=kv_len, reserved_skip_index=0,
-                )
-                if counters is not None:
-                    counters["attn_sm120_hits"] = counters.get("attn_sm120_hits", 0) + 1
-                    counters["attn_sm120_decode_hits"] = counters.get("attn_sm120_decode_hits", 0) + 1
-                return self.o_proj(attn_out.reshape(1, 4096))[0]
+            else:
+                return orig_self_attn(self, positions, hidden_states, forward_batch)
 
-            return orig_self_attn(self, positions, hidden_states, forward_batch)
+            prefix = runner._capture_prefix
+            if prefix is not None:
+                indices = prefix.kv_indices
+                indptr = prefix.indptr[kv_len - prefix.base]
+                kv_len_dev = indptr[1:]
+                out_loc = forward_batch.out_cache_loc[:width]
+            else:
+                indices, indptr, kv_len_dev = kv_i32[:kv_len], _get_indptr(kv_len), None
+                out_loc = forward_batch.out_cache_loc[:1] if width == 1 else kv_i32[kv_len-width:kv_len]
+
+            qkv, _ = self.qkv_proj(hidden_states)
+            pos = positions[..., :width]
+            attn_out = attn_mod.attn_sm120_forward(
+                qkv[:width], q_w, k_w, cos_sin, pos, out_loc, k_cache, v_cache, indices, indptr,
+                eps=eps, has_gate=has_gate, causal=True, scale=scaling,
+                mrope_axis_map=axis_map if pos.ndim == 2 else None,
+                max_kv_len=indices.numel(), kv_len_dev=kv_len_dev, reserved_skip_index=0,
+                out=prefill_out[:width].view(width, 16, 256) if prefill else None,
+            )
+            if counters is not None:
+                counters["attn_sm120_hits"] = counters.get("attn_sm120_hits", 0) + 1
+                key = "attn_sm120_prefill_hits" if prefill else "attn_sm120_decode_hits"
+                counters[key] = counters.get(key, 0) + 1
+            return self.o_proj(prefill_out if prefill else attn_out.reshape(width, 4096))[0]
 
         resources.callback(setattr, q35.Qwen3_5AttentionDecoderLayer, "self_attention", orig_self_attn)
         q35.Qwen3_5AttentionDecoderLayer.self_attention = _hooked_self_attention
         runner._attn_sm120_refs = (kv_i32, prefill_out, indptr_cache, layer_params)
+        runner._sm120_attn_complete = len(layer_params) == attn_layers
+        runner._rotary_capacity = min(params[4].shape[0] for params in layer_params.values())
         return True
     except Exception:
         return False
@@ -834,6 +847,75 @@ class _RowProjection:
         return torch.cat([self.method.apply(layer, row, bias) for row in x.split(1)])
 
 
+class _FixedPrefix:
+    # Own all graph inputs that depend on the opening. Row 0 ends the observation,
+    # rows 1..7 end the five actions and two terminators, including both suffix widths.
+    def __init__(self, runner, positions, position):
+        torch, device = runner._torch, runner.device
+        self.base = runner.resident_tokens + _LIVE_ROWS
+        self.position = position
+        # The request owns its page map for its entire lifetime. Only the active range moves.
+        self.kv_indices = runner._attn_sm120_refs[0]
+        self.indptr = torch.zeros((8, 2), device=device, dtype=torch.int32)
+        self.lengths_cpu = torch.arange(self.base, self.base + 8, dtype=torch.int32, device="cpu")
+        self.indptr[:, 1].copy_(self.lengths_cpu)
+        self.out_loc = runner._kv.new_zeros(_PREFILL_BUCKET)
+        self.out_loc[:_LIVE_ROWS].copy_(runner._kv[runner.resident_tokens:self.base])
+        self.decode_loc = runner._kv[self.base:self.base+7].clone()
+        self.positions = runner._kv.new_zeros(_PREFILL_BUCKET)
+        self.positions[:_LIVE_ROWS].copy_(torch.arange(runner.resident_tokens, self.base, device=device))
+        self.mrope = runner._kv.new_zeros((3, _PREFILL_BUCKET))
+        self.mrope[:, :_LIVE_ROWS].copy_(positions)
+        self.decode_pos = torch.arange(position, position + 7, device=device)
+        self.decode_mrope = self.decode_pos.expand(3, -1)
+        self.prefix_len = self.indptr.new_full((1,), runner.resident_tokens)
+        self.batches = []
+
+    def _bind_length(self, batch, end):
+        batch.seq_lens = self.indptr[end, 1:]
+        batch.seq_lens_cpu = self.lengths_cpu[end:end+1]
+        batch.seq_lens_sum = self.base + end
+        self.batches.append((batch, end))
+
+    def bind_decode(self, batch, offset, width):
+        rows = slice(offset, offset + width)
+        batch.positions = self.decode_pos[rows]
+        batch.mrope_positions = self.decode_mrope[:, rows]
+        batch.out_cache_loc = self.decode_loc[rows]
+        self._bind_length(batch, offset + width)
+
+    def bind_prefill(self, shared):
+        batch = copy(shared)
+        # An opening can reuse this bucket, including its padding and GDN input tables.
+        for name in ("input_ids", "input_embeds", "extend_seq_lens", "extend_start_loc", "retained_recurrent_state"):
+            tensor = getattr(shared, name, None)
+            if tensor is not None:
+                setattr(batch, name, tensor.clone())
+        batch.positions, batch.mrope_positions = self.positions, self.mrope
+        batch.out_cache_loc = self.out_loc
+        batch.extend_prefix_lens = self.prefix_len
+        batch.extend_prefix_lens_cpu = [self.base - _LIVE_ROWS]
+        self._bind_length(batch, 0)
+        return batch
+
+    def rebase(self, runner, delta_pos):
+        base = runner.resident_tokens + _LIVE_ROWS
+        delta = base - self.base
+        self.out_loc[:_LIVE_ROWS].copy_(runner._kv[runner.resident_tokens:base])
+        self.decode_loc.copy_(runner._kv[base:base+7])
+        self.positions[:_LIVE_ROWS].add_(delta)
+        self.mrope[:, :_LIVE_ROWS].add_(delta_pos)
+        self.decode_pos.add_(delta_pos)
+        self.indptr[:, 1].add_(delta)
+        self.lengths_cpu.add_(delta)
+        self.prefix_len.fill_(runner.resident_tokens)
+        for batch, end in self.batches:
+            batch.seq_lens_sum = base + end
+            if end == 0:
+                batch.extend_prefix_lens_cpu[0] = runner.resident_tokens
+        self.base, self.position = base, self.position + delta_pos
+
+
 class _ActionBlock:
     # Capture either the five-slot target verification or a two/three-row suffix.
     def __init__(self, runner: DirectActorRunner, base: int, position: int, width: int):
@@ -842,6 +924,9 @@ class _ActionBlock:
         torch = runner._torch
         self.runner = runner
         self.key = (base, position)
+        self.prefix_meta = prefix = runner._capture_prefix
+        if prefix is not None:
+            self.offset = base - prefix.base
         self.verify = width in (4, len(runner.allowed))
         self.backend = copy(runner.model_runner.attn_backend)
         self.full = self.backend.full_attn_backend = copy(self.backend.full_attn_backend)
@@ -851,6 +936,11 @@ class _ActionBlock:
         # FlashInfer mutates the regular decode plan. Freeze one plan per causal prefix.
         for i in range(width):
             row = runner._decode_batch(base + i, position + i)
+            self.rows.append(row)
+            if prefix is not None:
+                # Every full-attention layer uses SM120. A FlashInfer plan would freeze the old length.
+                prefix.bind_decode(row, self.offset + i, 1)
+                continue
             self.full.init_forward_metadata_out_graph(row)
             (wrapper,) = self.full.decode_cuda_graph_metadata[1]
             plan = copy(wrapper)
@@ -858,7 +948,6 @@ class _ActionBlock:
                          "_paged_kv_indices_buf", "_paged_kv_last_page_len_buf"):
                 setattr(plan, name, getattr(wrapper, name).clone())
             self.metadata.append(DecodeMetadata([plan]))
-            self.rows.append(row)
         self.linear.init_forward_metadata(self.rows[-1])
         self.batch = copy(self.rows[-1])
         self.batch.batch_size = width
@@ -866,8 +955,11 @@ class _ActionBlock:
         if not self.verify:
             self.ids[-2:].copy_(runner.terminators)
         self.batch.input_ids = self.ids
-        self.batch.positions = torch.arange(position, position + width, device=runner.device)
-        self.batch.mrope_positions = self.batch.positions.repeat(3, 1)
+        if prefix is None:
+            self.batch.positions = torch.arange(position, position + width, device=runner.device)
+            self.batch.mrope_positions = self.batch.positions.repeat(3, 1)
+        else:
+            prefix.bind_decode(self.batch, self.offset, width)
         self.batch._init_num_token_non_padded(device=runner.device, is_draft_worker=False)
         self.live = runner._live_state()
         self.saves = [t.new_empty((width - 1, *t.shape)) for t in self.live] if self.verify else []
@@ -1432,27 +1524,30 @@ class _SplitVision:
 
 class _FixedAction:
     split_vision = None
+    prefix_meta = None
 
     # SGLang owns the static batch. Keep every tensor referenced by raw child graphs alive.
     def __init__(self, runner, camera, prepared, positions, position, batch):
         torch = runner._torch
         self.prefix = runner.resident_tokens, runner.next_position
         self.camera = camera
-        self.batch = batch
         self.prepared = prepared
-        self.positions = positions
+        self.prefix_meta = meta = runner._capture_prefix
+        self.batch = batch if meta is None else meta.bind_prefill(batch)
+        self.positions = positions if meta is None else meta.mrope[:, :_LIVE_ROWS]
         self.stream = torch.cuda.current_stream()
         self.lib = _branch_library()
         self.handle = ct.c_void_p()
         backend = runner.model_runner.attn_backend
-        wrappers = backend.full_attn_backend.forward_metadata.prefill_wrappers
-        self.plans = [vars(wrapper).copy() for wrapper in wrappers]
         self.linear = backend.linear_attn_backend.prefill_graph_metadata
-        self.indptr = self.plans[0]["_paged_kv_indptr_buf"]
-        self.saved_ptr = self.indptr.clone()
         base = runner.resident_tokens + len(camera.tokens)
-        if self.saved_ptr[1].item() != base:
-            raise RuntimeError("Unexpected prefill KV plan")
+        if meta is None:
+            wrappers = backend.full_attn_backend.forward_metadata.prefill_wrappers
+            self.plans = [vars(wrapper).copy() for wrapper in wrappers]
+            self.indptr = self.plans[0]["_paged_kv_indptr_buf"]
+            self.saved_ptr = self.indptr.clone()
+            if self.saved_ptr[1].item() != base:
+                raise RuntimeError("Unexpected prefill KV plan")
         self.verify_width = runner.config.verify_width
         self.block = runner._block(base, position, self.verify_width)
         self.draft = torch.zeros_like(runner.tokens)
@@ -1462,6 +1557,28 @@ class _FixedAction:
         self.route_host = torch.zeros(3, dtype=torch.float32, device="cpu", pin_memory=True)
         self.guard_fired_host = torch.zeros(1, dtype=torch.long, device="cpu", pin_memory=True)
         self.capture(runner)
+
+    def rebase(self, runner, prepared):
+        meta = self.prefix_meta
+        if meta is None or not runner._can_rebase_prefix():
+            return False
+        delta_pos = runner.next_position - self.prefix[1]
+        end = runner.resident_tokens + _LIVE_ROWS + 7
+        if (end > min(runner.config.max_context_tokens, meta.kv_indices.numel())
+                or meta.position + delta_pos + 7 > runner._rotary_capacity
+                or int((prepared.input_ids == runner.policy.image_token_id).sum()) != len(self.index)):
+            return False
+        meta.rebase(runner, delta_pos)
+        for block in runner._blocks.values():
+            if block.prefix_meta is meta:
+                block.key = meta.base + block.offset, meta.position + block.offset
+        # Only a fallback GDN layer reads the shared prefill tables overwritten by the opening.
+        if not runner._sm120_gdn_complete:
+            runner._prime_fixed(self.prepared, self.positions)
+            if runner._fixed is not self:
+                return False
+        self.prefix = runner.resident_tokens, runner.next_position
+        return True
 
     def capture(self, runner):
         import flashinfer
@@ -1477,7 +1594,8 @@ class _FixedAction:
             use_w16a16=runner.config.vit_w16a16, counters=runner._diag,
             engine_cache=getattr(runner, "_vit_w16a16_cache", None),
         )
-        self.ids = self.camera.tokens.to(runner.device)
+        self.ids = (self.camera.tokens.to(runner.device) if self.prefix_meta is None
+                    else batch.input_ids[:_LIVE_ROWS])
         mask = self.camera.tokens == runner.policy.image_token_id
         self.index = mask.nonzero().flatten().to(runner.device)
         if runner.config.vision_peer_socket:
@@ -1488,7 +1606,8 @@ class _FixedAction:
         self.offsets = torch.tensor(decoder._slot_offsets, device=runner.device) + decoder._base_len
 
         def start():
-            self.indptr.copy_(self.saved_ptr)
+            if self.prefix_meta is None:
+                self.indptr.copy_(self.saved_ptr)
             block.ids.copy_(self.draft[:self.verify_width])
             self.ids.copy_(self.camera.tokens, non_blocking=True)
             images = (self.split_vision.embeddings if self.split_vision is not None
@@ -1588,13 +1707,16 @@ class _FixedAction:
         self.rows = []
         for i in range(4):
             row = copy(block.rows[i])
-            row.positions = block.batch.positions[i:i+1]
-            row.mrope_positions = row.positions.repeat(3, 1)
-            row.seq_lens = row.seq_lens.new_full((1,), block.key[0] + i + 1)
-            row.seq_lens_cpu = row.seq_lens_cpu.new_full((1,), block.key[0] + i + 1)
+            if self.prefix_meta is None:
+                row.positions = block.batch.positions[i:i+1]
+                row.mrope_positions = row.positions.repeat(3, 1)
+                row.seq_lens = row.seq_lens.new_full((1,), block.key[0] + i + 1)
+                row.seq_lens_cpu = row.seq_lens_cpu.new_full((1,), block.key[0] + i + 1)
+                block.full.forward_metadata = block.metadata[i]
+            else:
+                self.prefix_meta.bind_decode(row, i, 1)
             row.input_ids = tokens[i:i+1]
             self.rows.append(row)
-            block.full.forward_metadata = block.metadata[i]
             self.graphs.append(_record(partial(decode, i, row)))
         self.graphs.append(_record(finish))
         self.stream.synchronize()
@@ -1668,6 +1790,10 @@ class _FixedAction:
 
 class DirectActorRunner:
     _fixed = None
+    _capture_prefix = None
+    _sm120_attn_kernels = False
+    _sm120_attn_complete = False
+    _sm120_gdn_complete = False
     _can_capture = False
     _rooted_verify = False
     _host_timing = False
@@ -1689,6 +1815,7 @@ class DirectActorRunner:
         self._diag: dict[str, Any] = {
             "fixed_graph_replays": 0,
             "fixed_graph_captures": 0,
+            "prefix_invariant_reuses": 0,
             "generic_prefill_fallbacks": 0,
             "w4a4_decode_hits": 0,
             "w4a4_prefill_hits": 0,
@@ -1963,6 +2090,7 @@ class DirectActorRunner:
             window[:, self.mamba_pool_idx].zero_()
         self.resident_tokens = self.next_position = self.physical_tokens = self.turn = 0
         self._last_route_stats = {}
+        self._episode_guard_start = getattr(self, "_diag", {}).get("anti_stall_guard_fires", 0)
 
     def _batch(self, mode, ids, start, length, length_cpu, positions, mrope, **extras):
         from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardBatch
@@ -2046,9 +2174,12 @@ class DirectActorRunner:
     @_inference
     def prefill_opening(self, jpegs, state_np, prompt: str, authored_reasoning: str,
                         max_text_tokens: int | None = None) -> dict[str, Any]:
-        self.flush_suffix()
-        self.verifier.reset()
         torch = self._torch
+        self.flush_suffix()
+        if self._fixed is not None and self._fixed.stream != torch.cuda.current_stream():
+            # Finish prior post-response work before touching live state on a different stream.
+            self._discard_fixed()
+        self.verifier.reset()
         prepared = self._prepare(jpegs, state_np, prompt)
         ids = prepared.input_ids
         positions = prepared.position_ids.reshape(3, -1) + self.next_position
@@ -2066,10 +2197,20 @@ class DirectActorRunner:
         self.turn += 1
         if self._fixed is not None:
             fixed = self._fixed
-            if fixed.prefix != (self.resident_tokens, self.next_position) or fixed.stream != torch.cuda.current_stream():
-                self._discard_fixed()
-            else:
+            if fixed.prefix_meta is not None:
+                try:
+                    reused = fixed.rebase(self, prepared)
+                except BaseException:
+                    self._discard_fixed()
+                    raise
+                if reused:
+                    self._bump_diag("prefix_invariant_reuses")
+                else:
+                    self._discard_fixed()
+            elif fixed.prefix == (self.resident_tokens, self.next_position):
                 self._prime_fixed(fixed.prepared, fixed.positions)
+            else:
+                self._discard_fixed()
         torch.cuda.synchronize(self.device)
         return {"resident_tokens": self.resident_tokens, "next_position": self.next_position, "token_ids": suffix,
                 "used_prefill_graph": bool(out.can_run_graph)}
@@ -2080,6 +2221,8 @@ class DirectActorRunner:
             device = getattr(self, "device", None)
             if torch is not None and device is not None and hasattr(torch, "cuda"):
                 torch.cuda.synchronize(device)
+            if isinstance(self._fixed.prefix_meta, _FixedPrefix):
+                self._blocks.clear()
             self._fixed.close()
             self._fixed = None
 
@@ -2119,6 +2262,9 @@ class DirectActorRunner:
         self._camera_fill_s = time.perf_counter() - start
         return filled
 
+    def _can_rebase_prefix(self):
+        return self.config.prefix_invariant_graph and self._sm120_attn_kernels and self._sm120_attn_complete
+
     def _try_capture(self, obs, prepared, positions, position):
         if (prepared.input_ids.numel() != _LIVE_ROWS or len(obs.images) != 3
                 or prepared.image_grid_thw is None or prepared.pixel_values is None):
@@ -2139,11 +2285,22 @@ class DirectActorRunner:
         if base + 7 > self.config.max_context_tokens:
             raise ValueError("Turn exceeds the static KV window")
         verify_w = self.config.verify_width
-        self._block(base, position, verify_w)
-        if verify_w == 5:
-            self._block(base + 5, position + 5, 2)
-        self._block(base + 4, position + 4, 3)
-        self._prime_fixed(prepared, positions, camera, position)
+        if self._can_rebase_prefix():
+            if position + 7 > self._rotary_capacity:
+                raise ValueError("Turn exceeds the rotary position cache")
+            # Generic blocks from a previous turn may have the same key but frozen pointers.
+            self._blocks.clear()
+            self._capture_prefix = _FixedPrefix(self, positions, position)
+        try:
+            self._block(base, position, verify_w)
+            if verify_w == 5:
+                self._block(base + 5, position + 5, 2)
+            self._block(base + 4, position + 4, 3)
+            self._prime_fixed(prepared, positions, camera, position)
+        finally:
+            if self._capture_prefix is not None and self._fixed is None:
+                self._blocks.clear()
+            self._capture_prefix = None
 
     def _block(self, base, position, width):
         block = self._blocks.get(width)
@@ -2262,6 +2419,7 @@ class DirectActorRunner:
             diag = self._diag = {
                 "fixed_graph_replays": 0,
                 "fixed_graph_captures": 0,
+                "prefix_invariant_reuses": 0,
                 "generic_prefill_fallbacks": 0,
                 "w4a4_decode_hits": 0,
                 "w4a4_prefill_hits": 0,
@@ -2274,6 +2432,8 @@ class DirectActorRunner:
     def diagnostics(self) -> dict[str, Any]:
         """Return lightweight runtime counters proving persistent graph and kernel execution."""
         diag = dict(getattr(self, "_diag", {}))
+        if "anti_stall_guard_fires" in diag:
+            diag["episode_guard_fires"] = diag["anti_stall_guard_fires"] - getattr(self, "_episode_guard_start", 0)
         if "verify_accept_hist" in diag:
             diag["verify_accept_hist"] = diag["verify_accept_hist"].copy()
         return diag

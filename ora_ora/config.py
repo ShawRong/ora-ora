@@ -12,10 +12,12 @@ from typing import Any
 
 from ora_ora.connectors import VALID_TRANSPORTS
 from ora_ora.coordinator.multi_actor_hub import RobotPolicy
+from ora_ora.coordinator.phase_gate import PhaseGateConfig
 from ora_ora.serving.mtp_action_drafter import TEMPORAL_REPEAT_SENTINEL, is_temporal_repeat
 from ora_ora.serving.single_gpu_dual_role import DualRoleConfig
 from ora_ora.serving.vision_peer import DEFAULT_VISION_PEER_DEADLINE_MS, validate_peer_deadline
 from ora_ora.coordinator.bounded_wait import (
+    CoordinatorConfig,
     VALID_BRIDGES,
     VALID_PRECISIONS,
     validate_asymmetric_precision_pair,
@@ -91,6 +93,8 @@ _ALLOWED_ACTOR_KEYS = {
     "vision_peer_socket",
     "vision_peer_deadline_ms",
     "target_rooted_verify",
+    "prefix_invariant_graph",
+    "action_top_k",
     "mtp_drafter",
 }
 _ALLOWED_THINKER_KEYS = {
@@ -116,7 +120,10 @@ _ALLOWED_THINKER_KEYS = {
 }
 _ALLOWED_MTP_KEYS = {"enabled", "checkpoint", "short_block_size"}
 _ALLOWED_GDN_KEYS = {"transport", "ring_slots", "gdn_mode", "export_mode", "verify_checksum"}
-_ALLOWED_COORD_KEYS = {"sync_opening_think", "w_wait_ms", "bridge_policy", "phase_gate"}
+_ALLOWED_COORD_KEYS = {
+    "sync_opening_think", "w_wait_ms", "bridge_policy", "phase_gate",
+    "max_idle_chunks", "guard_fire_replan_thresh",
+}
 _ALLOWED_PHASE_GATE_KEYS = {
     "enabled",
     "max_stale_chunks",
@@ -270,6 +277,8 @@ class ActorRoleConfig:
     vision_peer_socket: str | None = None
     vision_peer_deadline_ms: float = DEFAULT_VISION_PEER_DEADLINE_MS
     target_rooted_verify: bool = False
+    prefix_invariant_graph: bool = False
+    action_top_k: int = 0
 
     @property
     def temporal_repeat(self) -> bool:
@@ -402,6 +411,17 @@ class DeploymentConfig:
     )
 
     fleet: dict[str, Any] | None = None
+    max_idle_chunks: int = 0
+    guard_fire_replan_thresh: int = 0
+
+    def coordinator_config(self) -> CoordinatorConfig:
+        return CoordinatorConfig(
+            w_wait_ms=self.w_wait_ms, sync_opening_think=self.sync_opening_think,
+            bridge_policy=self.bridge_policy, gdn_mode=self.gdn_bridge.gdn_mode,
+            actor_precision=self.actor.precision, thinker_precision=self.thinker.precision,
+            phase_gate=PhaseGateConfig(**self.phase_gate), max_idle_chunks=self.max_idle_chunks,
+            guard_fire_replan_thresh=self.guard_fire_replan_thresh,
+        )
 
     @property
     def is_colocated_single_gpu(self) -> bool:
@@ -432,8 +452,11 @@ class DeploymentConfig:
         if self.actor.runner_mode not in ACTOR_RUNNERS:
             raise ValueError(f"Invalid actor.runner_mode={self.actor.runner_mode!r}")
         validate_peer_deadline(self.actor.vision_peer_deadline_ms)
-        if not isinstance(self.actor.target_rooted_verify, bool):
-            raise ValueError("actor.target_rooted_verify must be a boolean")
+        for name in ("target_rooted_verify", "prefix_invariant_graph"):
+            if not isinstance(getattr(self.actor, name), bool):
+                raise ValueError(f"actor.{name} must be a boolean")
+        if type(self.actor.action_top_k) is not int or self.actor.action_top_k < 0:
+            raise ValueError("actor.action_top_k must be a non-negative integer")
         if self.actor.precision not in VALID_PRECISIONS:
             raise ValueError(f"Invalid actor.precision={self.actor.precision!r}")
         if self.thinker.precision not in VALID_PRECISIONS:
@@ -444,6 +467,7 @@ class DeploymentConfig:
             raise ValueError(f"Invalid gdn_bridge.gdn_mode={self.gdn_bridge.gdn_mode!r}")
         if self.bridge_policy not in VALID_BRIDGES:
             raise ValueError(f"Invalid coordinator.bridge_policy={self.bridge_policy!r}")
+        self.coordinator_config()
         if self.actor.mtp_drafter.short_block_size < 1:
             raise ValueError("actor.mtp_drafter.short_block_size must be >= 1")
         if self.actor.mtp_drafter.enabled and not self.actor.mtp_drafter.checkpoint.strip():
@@ -589,6 +613,7 @@ class DeploymentConfig:
         python_executable: str | None = None,
         runtime_profile: str = "ordinary",
         fast_w8a8_prefill: bool | None = None,
+        action_top_k: int | None = None,
     ) -> dict[str, Any]:
         """Build portable environment + launch commands matching upstream `amazon-far/Ora` `serve.py`."""
         prec_info = self.validate()
@@ -598,6 +623,8 @@ class DeploymentConfig:
             self._validate_ordinary_weights()
         preview = runtime_profile == "oh-my-gah"
         direct = self.actor.runner_mode == "direct_actor"
+        if action_top_k is not None and (not direct or type(action_top_k) is not int or action_top_k < 0):
+            raise ValueError("--action-top-k requires direct_actor and a non-negative integer")
         if direct:
             if not preview or self.actor.precision != "nvfp4" or not self.actor.action_only:
                 raise ValueError("direct_actor requires an NVFP4 action-only Actor and --profile oh-my-gah")
@@ -684,6 +711,16 @@ class DeploymentConfig:
                 actor_env["ORA_VISION_PEER_DEADLINE_MS"] = str(deadline)
             if os.environ.get("ORA_TARGET_ROOTED_VERIFY", "1" if self.actor.target_rooted_verify else "0") == "1":
                 actor_env["ORA_TARGET_ROOTED_VERIFY"] = "1"
+            if os.environ.get("ORA_PREFIX_INVARIANT_GRAPH", "1" if self.actor.prefix_invariant_graph else "0") == "1":
+                actor_env["ORA_PREFIX_INVARIANT_GRAPH"] = "1"
+            if action_top_k is not None:
+                actor_cmd += ["--action-top-k", str(action_top_k)]
+            else:
+                top_k = int(os.environ.get("ORA_ACTION_TOP_K", self.actor.action_top_k))
+                if top_k < 0:
+                    raise ValueError("ORA_ACTION_TOP_K must be a non-negative integer")
+                if top_k:
+                    actor_env["ORA_ACTION_TOP_K"] = str(top_k)
             if os.environ.get("ORA_HOST_TIMING_BREAKDOWN") == "1":
                 actor_env["ORA_HOST_TIMING_BREAKDOWN"] = "1"
             if cross_gpu_gdn:
@@ -734,6 +771,8 @@ class DeploymentConfig:
                 "w_wait_ms": self.w_wait_ms,
                 "bridge_policy": self.bridge_policy,
                 "phase_gate": dict(self.phase_gate),
+                **({"max_idle_chunks": self.max_idle_chunks} if self.max_idle_chunks else {}),
+                **({"guard_fire_replan_thresh": self.guard_fire_replan_thresh} if self.guard_fire_replan_thresh else {}),
             },
             "actor": {
                 "ws_url": f"ws://{self.actor.host}:{self.actor.port}/",
@@ -916,6 +955,8 @@ def load_deployment_config(
         vision_peer_socket=act_d.get("vision_peer_socket") or None,
         vision_peer_deadline_ms=float(act_d.get("vision_peer_deadline_ms", DEFAULT_VISION_PEER_DEADLINE_MS)),
         target_rooted_verify=act_d.get("target_rooted_verify", False),
+        prefix_invariant_graph=act_d.get("prefix_invariant_graph", False),
+        action_top_k=act_d.get("action_top_k", 0),
         mtp_drafter=MtpDrafterConfig(
             enabled=bool(mtp_d.get("enabled", act_d.get("action_only", True))),
             checkpoint=str(mtp_d.get("checkpoint", TEMPORAL_REPEAT_SENTINEL) or ""),
@@ -971,6 +1012,8 @@ def load_deployment_config(
         w_wait_ms=float(coord_d.get("w_wait_ms", 0.0)),
         bridge_policy=str(coord_d.get("bridge_policy", "hybrid_open_fresh")),
         phase_gate=pg_d,
+        max_idle_chunks=coord_d.get("max_idle_chunks", 0),
+        guard_fire_replan_thresh=coord_d.get("guard_fire_replan_thresh", 0),
     )
     cfg.validate()
     return cfg

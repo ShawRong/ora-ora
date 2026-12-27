@@ -22,6 +22,19 @@ constexpr int ROTARY_DIM = 64;
 constexpr int HALF_ROTARY = 32;
 constexpr float LOG2E = 1.44269504088896340736f;
 
+// The scalar path retains the original paged range. Dynamic launches reserve the full index table.
+__device__ __forceinline__ int live_kv_len(
+    const int32_t* kv_indptr, const int32_t* kv_len_ptr, int capacity
+) {
+    const int base = kv_indptr[0];
+    const int kv_len_scalar = kv_indptr[1] - base;
+    const int kv_len = kv_len_ptr ? kv_len_ptr[0] : kv_len_scalar;
+    if (kv_len_ptr && (base < 0 || base > capacity || kv_len < 0 || kv_len > capacity - base)) {
+        return 0;
+    }
+    return kv_len;
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -242,6 +255,7 @@ attn_decode_split_sm120_kernel(
     const __nv_bfloat16* __restrict__ v_cache,
     const int32_t* __restrict__ kv_indices,
     const int32_t* __restrict__ kv_indptr,
+    const int32_t* kv_len_ptr, int kv_capacity,
     __half* __restrict__ partial_o,  // [4, total_q_rows, num_splits, 256] normalized FP16
     float* __restrict__ partial_m,   // [4, total_q_rows, num_splits]
     float* __restrict__ partial_l,   // [4, total_q_rows, num_splits]
@@ -260,7 +274,7 @@ attn_decode_split_sm120_kernel(
     const int tid_in_grp = lane & 3;
 
     const int kv_base_off = kv_indptr[0];
-    const int kv_len = kv_indptr[1] - kv_base_off;
+    const int kv_len = live_kv_len(kv_indptr, kv_len_ptr, kv_capacity);
     const int prefix_len = kv_len - M;
     const int total_q_rows = M * GQA;
 
@@ -315,6 +329,7 @@ attn_decode_split_sm120_kernel(
     }
     const float scale_log2 = scale * LOG2E;
 
+    // Empty splits must still overwrite the partials consumed by the fixed-size merge.
     if (kv_start < kv_end) {
         const int num_tiles = (kv_end - kv_start + TILE_KV - 1) / TILE_KV;
         const int k_ld_row = ((lane >= 16) ? 8 : 0) + (lane & 7);
@@ -574,12 +589,13 @@ __global__ void gather_kv_bf16_to_f16_sm120_kernel(
     const __nv_bfloat16* __restrict__ v_cache,
     const int32_t* __restrict__ kv_indices,
     const int32_t* __restrict__ kv_indptr,
+    const int32_t* kv_len_ptr, int kv_capacity,
     __half* __restrict__ k_f16,
     __half* __restrict__ v_f16,
     int64_t cache_token_stride
 ) {
     const int kv_base = kv_indptr[0];
-    const int kv_len = kv_indptr[1] - kv_base;
+    const int kv_len = live_kv_len(kv_indptr, kv_len_ptr, kv_capacity);
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int pos = blockIdx.x * 8 + warp_id;
@@ -601,6 +617,7 @@ attn_prefill_8w64_split2_sm120_kernel(
     const __half* __restrict__ k_f16,
     const __half* __restrict__ v_f16,
     const int32_t* __restrict__ kv_indptr,
+    const int32_t* kv_len_ptr, int kv_capacity,
     __half* __restrict__ partial_o,  // [2, M, 16, 256]
     float* __restrict__ partial_m,   // [2, M, 16]
     float* __restrict__ partial_l,   // [2, M, 16]
@@ -627,7 +644,7 @@ attn_prefill_8w64_split2_sm120_kernel(
     const int h_q = h_kv * GQA + warp_g;
     const int d_base = warp_d * 128;
 
-    const int kv_len = kv_indptr[1] - kv_indptr[0];
+    const int kv_len = live_kv_len(kv_indptr, kv_len_ptr, kv_capacity);
     const int prefix_len = kv_len - M;
 
     const int r0 = q_base + group_id;
@@ -982,9 +999,9 @@ int launch_fused_qknorm_mrope_kvappend_sm120(
 
 int launch_attn_decode_sm120(
     const void* q, const void* qkv, const void* k_cache, const void* v_cache,
-    const void* kv_indices, const void* kv_indptr, void* out,
+    const void* kv_indices, const void* kv_indptr, const int32_t* kv_len_ptr, void* out,
     void* partial_o_f16, void* partial_m, void* partial_l,
-    int M, int64_t qkv_row_stride, int64_t cache_token_stride,
+    int M, int kv_capacity, int64_t qkv_row_stride, int64_t cache_token_stride,
     int num_splits, float scale, int has_gate, int causal, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
@@ -995,20 +1012,20 @@ int launch_attn_decode_sm120(
     if (M <= 4) {
         if (causal) attn_decode_split_sm120_kernel<1, true><<<g1, b1, 0, stream>>>(
             (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
-            (const int32_t*)kv_indices, (const int32_t*)kv_indptr,
+            (const int32_t*)kv_indices, (const int32_t*)kv_indptr, kv_len_ptr, kv_capacity,
             (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, cache_token_stride, num_splits, scale);
         else attn_decode_split_sm120_kernel<1, false><<<g1, b1, 0, stream>>>(
             (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
-            (const int32_t*)kv_indices, (const int32_t*)kv_indptr,
+            (const int32_t*)kv_indices, (const int32_t*)kv_indptr, kv_len_ptr, kv_capacity,
             (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, cache_token_stride, num_splits, scale);
     } else {
         if (causal) attn_decode_split_sm120_kernel<2, true><<<g1, b1, 0, stream>>>(
             (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
-            (const int32_t*)kv_indices, (const int32_t*)kv_indptr,
+            (const int32_t*)kv_indices, (const int32_t*)kv_indptr, kv_len_ptr, kv_capacity,
             (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, cache_token_stride, num_splits, scale);
         else attn_decode_split_sm120_kernel<2, false><<<g1, b1, 0, stream>>>(
             (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
-            (const int32_t*)kv_indices, (const int32_t*)kv_indptr,
+            (const int32_t*)kv_indices, (const int32_t*)kv_indptr, kv_len_ptr, kv_capacity,
             (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, cache_token_stride, num_splits, scale);
     }
 
@@ -1025,7 +1042,7 @@ int launch_attn_decode_sm120(
 
 int launch_attn_prefill_sm120(
     const void* q, const void* qkv, const void* k_cache, const void* v_cache,
-    const void* kv_indices, const void* kv_indptr, void* out,
+    const void* kv_indices, const void* kv_indptr, const int32_t* kv_len_ptr, void* out,
     void* k_f16_buf, void* v_f16_buf,
     void* partial_o_f16, void* partial_m, void* partial_l,
     int M, int max_kv_len, int64_t qkv_row_stride, int64_t cache_token_stride,
@@ -1036,7 +1053,7 @@ int launch_attn_prefill_sm120(
         dim3 g_gath((max_kv_len + 7) >> 3, HKV, 1);
         gather_kv_bf16_to_f16_sm120_kernel<<<g_gath, dim3(256, 1, 1), 0, stream>>>(
             (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
-            (const int32_t*)kv_indices, (const int32_t*)kv_indptr,
+            (const int32_t*)kv_indices, (const int32_t*)kv_indptr, kv_len_ptr, max_kv_len,
             (__half*)k_f16_buf, (__half*)v_f16_buf, cache_token_stride
         );
     }
@@ -1055,7 +1072,8 @@ int launch_attn_prefill_sm120(
         }
         attn_prefill_8w64_split2_sm120_kernel<true><<<g, b, sm, stream>>>(
             (const __nv_bfloat16*)q, (const __half*)k_f16_buf, (const __half*)v_f16_buf,
-            (const int32_t*)kv_indptr, (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, scale);
+            (const int32_t*)kv_indptr, kv_len_ptr, max_kv_len,
+            (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, scale);
     } else {
         static uint64_t cfg_mask_f = 0ULL;
         if (!dev_bit || !(cfg_mask_f & dev_bit)) {
@@ -1064,7 +1082,8 @@ int launch_attn_prefill_sm120(
         }
         attn_prefill_8w64_split2_sm120_kernel<false><<<g, b, sm, stream>>>(
             (const __nv_bfloat16*)q, (const __half*)k_f16_buf, (const __half*)v_f16_buf,
-            (const int32_t*)kv_indptr, (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, scale);
+            (const int32_t*)kv_indptr, kv_len_ptr, max_kv_len,
+            (__half*)partial_o_f16, (float*)partial_m, (float*)partial_l, M, scale);
     }
 
     dim3 gm(M, 4, 1);
