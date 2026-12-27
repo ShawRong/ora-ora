@@ -270,8 +270,10 @@ class DirectBackend:
         obs = prefill.observation
         shm_handle = _extract_shm_handle(obs)
         try:
+            max_text = getattr(getattr(self.runner, "config", None), "max_text_tokens", 2048)
             result = self.runner.prefill_opening(
-                obs, None, self.prompt if not self.runner.turn else None, prefill.reasoning
+                obs, None, self.prompt if not self.runner.turn else None, prefill.reasoning,
+                max_text_tokens=max_text,
             )
             return tuple(result["token_ids"])
         finally:
@@ -376,6 +378,7 @@ def parse_args(argv=None):
     parser.add_argument("--mem-fraction", type=float, default=0.72)
     parser.add_argument("--max-context-tokens", type=int, default=8192)
     parser.add_argument("--max-image-tokens", type=int, default=4096)
+    parser.add_argument("--max-text-tokens", type=int, default=2048)
     parser.add_argument("--shm-obs-ring", default=None)
     parser.add_argument("--shm-obs-verify-checksum", action="store_true")
     return parser.parse_args(argv)
@@ -460,6 +463,7 @@ def main(runner_cls, config_cls):
         vit_w16a16=os.environ.get("ORA_VIT_W16A16", "1") == "1",
         verify_width=int(os.environ.get("ORA_VERIFY_WIDTH", "4")),
         post_response_suffix=os.environ.get("ORA_POST_RESPONSE_SUFFIX", "1") == "1",
+        max_text_tokens=int(getattr(args, "max_text_tokens", 2048)),
     )
     with runner_cls(config) as runner:
         asyncio.run(serve_actor(runner, args))

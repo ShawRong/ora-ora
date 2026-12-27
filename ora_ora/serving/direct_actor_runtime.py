@@ -42,6 +42,7 @@ class DirectActorConfig:
     vit_w16a16: bool = True
     verify_width: int = 4
     post_response_suffix: bool = True
+    max_text_tokens: int = 2048
     # Approximate action prefill only. Never enable for bit-exact replay.
     fp8_fp16acc_prefill: bool = False
 
@@ -56,6 +57,8 @@ class DirectActorConfig:
             raise ValueError("ring_slots must be in [2, 16]")
         if self.verify_width not in (4, 5):
             raise ValueError("verify_width must be 4 or 5")
+        if self.max_text_tokens < 1:
+            raise ValueError("max_text_tokens must be >= 1")
         if self.fp8_fp16acc_prefill and (self.w8a8 or not (
                 self.persistent_action_graph and self.lazy_suffix and self.temporal_repeat)):
             raise ValueError("Dual-pass FP8 requires the W8A16 persistent action graph")
@@ -1543,14 +1546,15 @@ class DirectActorRunner:
 
     @_inference
     def prefill_opening(self, jpegs, state_np, prompt: str, authored_reasoning: str,
-                        max_text_tokens: int = 512) -> dict[str, Any]:
+                        max_text_tokens: int | None = None) -> dict[str, Any]:
         self.flush_suffix()
         self.verifier.reset()
         torch = self._torch
         prepared = self._prepare(jpegs, state_np, prompt)
         ids = prepared.input_ids
         positions = prepared.position_ids.reshape(3, -1) + self.next_position
-        suffix = self.policy.authored_suffix(_literal_plan(authored_reasoning), max_text_tokens)
+        limit = self.config.max_text_tokens if max_text_tokens is None else int(max_text_tokens)
+        suffix = self.policy.authored_suffix(_literal_plan(authored_reasoning), limit)
         if suffix:
             start = int(positions.max()) + 1
             extra = torch.arange(start, start + len(suffix)).expand(3, -1)
