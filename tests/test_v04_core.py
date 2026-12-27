@@ -161,6 +161,32 @@ class TestV04CoreIntegrations(unittest.TestCase):
         self.assertEqual(events, ["step", "yield_action", "replay:3"])
         self.assertIsNone(runner.suffix.pending)
 
+    def test_06_w8a16_prefill_and_gdn_sm120_zero_gpu_import_and_cpu_fail_closed(self) -> None:
+        kdir = Path(__file__).resolve().parents[1] / "ora_ora" / "kernels"
+        self.assertTrue((kdir / "w8a16_prefill_sm120.cu").is_file())
+        self.assertTrue((kdir / "gdn_sm120.cu").is_file())
+        code = (
+            "import sys; "
+            "from ora_ora.kernels import w8a16_prefill_linear_sm120, preallocate_w8a16_prefill_buffers, "
+            "gdn_decode_sm120, gdn_prefill_sm120, preallocate_gdn_sm120; "
+            "assert 'torch' not in sys.modules; "
+            "assert 'triton' not in sys.modules; "
+            "print('OK')"
+        )
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(p.stdout.strip(), "OK")
+
+        from ora_ora.kernels import gdn_decode_sm120, gdn_prefill_sm120, w8a16_prefill_linear_sm120
+
+        cpu = SimpleNamespace(is_cuda=False)
+        for fn in (
+            lambda: w8a16_prefill_linear_sm120(cpu, cpu, cpu),
+            lambda: gdn_decode_sm120(cpu, cpu, cpu, cpu, cpu, cpu, cpu, cpu, cpu),
+            lambda: gdn_prefill_sm120(cpu, cpu, cpu, cpu, cpu, cpu, cpu, cpu, cpu, cpu),
+        ):
+            with self.assertRaisesRegex(ValueError, "CUDA"):
+                fn()
+
 
 if __name__ == "__main__":
     unittest.main()

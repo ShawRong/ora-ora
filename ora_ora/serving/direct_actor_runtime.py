@@ -286,6 +286,23 @@ class _W8A8Prefill:
         return self.mod.w8a8_prefill_linear_fp16acc(x, layer.weight, layer.row_scale.view(-1))
 
 
+class _W8A16Prefill:
+    # Strict W8A16 BF16 x FP8 -> BF16 SM120 prefill (TMA h16816 wide + fused Split-K narrow N<=128).
+    def __init__(self, device, counters: dict[str, int] | None = None):
+        import importlib
+
+        self.mod = importlib.import_module("ora_ora.kernels.w8a16_prefill_sm120")
+        self.counters = counters
+        self.mod.preallocate_buffers(max_m=_PREFILL_BUCKET, k=4096, device=device)
+
+    def apply(self, layer, x, bias=None):
+        if bias is not None or x.shape != (_PREFILL_BUCKET, 4096):
+            raise ValueError("Unexpected W8A16 prefill bucket")
+        if self.counters is not None:
+            self.counters["w8a16_prefill_hits"] += 1
+        return self.mod.w8a16_prefill_linear_sm120(x, layer.weight, layer.row_scale.view(-1))
+
+
 def verify_strict_bf16_vit(visual_model: Any) -> bool:
     """Assert that hybrid FP8 vision patches are absent on the vision encoder and its blocks."""
     if getattr(visual_model, "_ora_hybrid_fp8", False):
@@ -430,6 +447,121 @@ def _install_sm120_decode_kernels(
     return status
 
 
+def _install_sm120_gdn_kernels(
+    runner: DirectActorRunner,
+    resources: ExitStack,
+    counters: dict[str, Any] | None = None,
+) -> bool:
+    """Wire strict-lossless SM120 24-layer GDN kernels (prefill M=917, verify, suffix, decode M=1)."""
+    if os.environ.get("ORA_OPT_KERNELS", "1").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if os.environ.get("ORA_GDN_SM120", "1").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    import importlib
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        return False
+    try:
+        gdn_mod = importlib.import_module("ora_ora.kernels.gdn_sm120")
+        import sglang.srt.models.qwen3_5 as q35
+
+        gdn_mod.preallocate_gdn_sm120(device=runner.device, prefill_m=_LIVE_ROWS, max_decode_batch=1)
+        cache_idx = torch.tensor([runner.mamba_pool_idx], dtype=torch.int32, device=runner.device)
+        has_init_true = torch.tensor([True], dtype=torch.bool, device=runner.device)
+        prefill_out = torch.zeros((_PREFILL_BUCKET, 4096), dtype=torch.bfloat16, device=runner.device)
+
+        layer_params: dict[int, tuple[Any, ...]] = {}
+        for mod in runner.model_runner.model.modules():
+            if isinstance(mod, q35.Qwen3_5GatedDeltaNet):
+                if (mod.num_k_heads // mod.attn_tp_size != 16
+                        or mod.num_v_heads // mod.attn_tp_size != 32
+                        or mod.head_k_dim != 128 or mod.head_v_dim != 128):
+                    continue
+                cache = runner.req_pool.mamba2_layer_cache(mod.layer_id)
+                conv_state = cache.conv[0]
+                ssm_state = cache.temporal
+                conv_w = mod.conv1d.weight.detach().view(8192, 4).contiguous()
+                conv_bias = mod.conv1d.bias.detach().contiguous() if mod.conv1d.bias is not None else None
+                a_log = mod.A_log.detach().float().contiguous()
+                dt_bias = mod.dt_bias.detach().float().contiguous()
+                norm_w = mod.norm.weight.detach().float().contiguous()
+                layer_params[mod.layer_id] = (conv_state, ssm_state, conv_w, conv_bias, a_log, dt_bias, norm_w)
+
+        if not layer_params:
+            return False
+
+        orig_forward = q35.Qwen3_5GatedDeltaNet.forward
+
+        def _hooked_gdn_forward(self, hidden_states, forward_batch):
+            params = layer_params.get(self.layer_id)
+            if params is None:
+                return orig_forward(self, hidden_states, forward_batch)
+            conv_state, ssm_state, conv_w, conv_bias, a_log, dt_bias, norm_w = params
+
+            # 1. Fixed-bucket action prefill (917 live rows inside 928 padded bucket)
+            if getattr(runner, "_in_fixed_prefill", False) and hidden_states.ndim == 2 and hidden_states.shape[0] == _PREFILL_BUCKET:
+                qkvz, ba = self._forward_input_proj(hidden_states)
+                gdn_mod.gdn_prefill_sm120(
+                    qkvz[:_LIVE_ROWS], ba[:_LIVE_ROWS],
+                    conv_state, conv_w, a_log, dt_bias, ssm_state, norm_w,
+                    cache_idx, has_init_true, conv_bias=conv_bias, out=prefill_out[:_LIVE_ROWS],
+                )
+                if counters is not None:
+                    counters["gdn_sm120_hits"] = counters.get("gdn_sm120_hits", 0) + 1
+                    counters["gdn_sm120_prefill_hits"] = counters.get("gdn_sm120_prefill_hits", 0) + 1
+                return self.out_proj(prefill_out)[0]
+
+            # 2. Captured _ActionBlock (suffix width=2/3 single-launch, verify width=4/5 with checkpoints)
+            active_block = getattr(runner, "_active_action_block", None)
+            if active_block is not None and hidden_states.ndim == 2 and 1 <= hidden_states.shape[0] <= 8:
+                qkvz, ba = self._forward_input_proj(hidden_states)
+                width = hidden_states.shape[0]
+                if not active_block.verify:
+                    core_out = gdn_mod.gdn_decode_sm120(
+                        qkvz, ba, conv_state, conv_w, a_log, dt_bias, ssm_state, norm_w,
+                        cache_idx, conv_bias=conv_bias,
+                    )
+                else:
+                    src = (conv_state[runner.mamba_pool_idx], ssm_state[runner.mamba_pool_idx])
+                    parts = []
+                    for i in range(width):
+                        parts.append(gdn_mod.gdn_decode_sm120(
+                            qkvz[i:i+1], ba[i:i+1], conv_state, conv_w, a_log, dt_bias, ssm_state, norm_w,
+                            cache_idx, conv_bias=conv_bias,
+                        ))
+                        if i < width - 1:
+                            for dst, state in zip(active_block.saves, src, strict=True):
+                                dst[i, active_block.layer_index].copy_(state)
+                    core_out = torch.cat(parts, dim=0)
+                active_block.layer_index += 1
+                if counters is not None:
+                    counters["gdn_sm120_hits"] = counters.get("gdn_sm120_hits", 0) + 1
+                    counters["gdn_sm120_decode_hits"] = counters.get("gdn_sm120_decode_hits", 0) + 1
+                return self.out_proj(core_out)[0]
+
+            # 3. Single-token decode M=1
+            if hidden_states.ndim == 2 and hidden_states.shape[0] == 1 and forward_batch.forward_mode.is_decode():
+                qkvz, ba = self._forward_input_proj(hidden_states)
+                core_out = gdn_mod.gdn_decode_sm120(
+                    qkvz, ba, conv_state, conv_w, a_log, dt_bias, ssm_state, norm_w,
+                    cache_idx, conv_bias=conv_bias,
+                )
+                if counters is not None:
+                    counters["gdn_sm120_hits"] = counters.get("gdn_sm120_hits", 0) + 1
+                    counters["gdn_sm120_decode_hits"] = counters.get("gdn_sm120_decode_hits", 0) + 1
+                return self.out_proj(core_out)[0]
+
+            return orig_forward(self, hidden_states, forward_batch)
+
+        resources.callback(setattr, q35.Qwen3_5GatedDeltaNet, "forward", orig_forward)
+        q35.Qwen3_5GatedDeltaNet.forward = _hooked_gdn_forward
+        runner._gdn_sm120_refs = (cache_idx, has_init_true, prefill_out, layer_params)
+        return True
+    except Exception:
+        return False
+
+
 @cache
 def _shared_rows():
     import triton
@@ -551,18 +683,23 @@ class _ActionBlock:
 
         self.layer_index = 0
         model = self.runner.model_runner.model
-        with forward_context(ForwardContext(attn_backend=self.backend), forward_batch=self.batch):
-            hidden = model.model(input_ids=self.ids, positions=self.batch.mrope_positions, forward_batch=self.batch)
-            if self.layer_index != self.live[-1].size(0):
-                raise RuntimeError("Incomplete GDN checkpoint")
-            if self.verify:
-                tokens = self.runner.tokens
-                for i, allowed in enumerate(self.runner.allowed[1:]):
-                    logits = model.logits_processor._compute_lm_head(hidden[i:i+1], model.lm_head)[0]
-                    tokens[i+1:i+2].copy_(_pick(logits, allowed))
-                # Slot zero matched before replay. Later matches count only until the first miss.
-                w = len(self.ids)
-                self.accepted = (tokens[1:w] == self.ids[1:w]).int().cumprod(0).sum() + 1
+        prev_block = getattr(self.runner, "_active_action_block", None)
+        self.runner._active_action_block = self
+        try:
+            with forward_context(ForwardContext(attn_backend=self.backend), forward_batch=self.batch):
+                hidden = model.model(input_ids=self.ids, positions=self.batch.mrope_positions, forward_batch=self.batch)
+                if self.layer_index != self.live[-1].size(0):
+                    raise RuntimeError("Incomplete GDN checkpoint")
+                if self.verify:
+                    tokens = self.runner.tokens
+                    for i, allowed in enumerate(self.runner.allowed[1:]):
+                        logits = model.logits_processor._compute_lm_head(hidden[i:i+1], model.lm_head)[0]
+                        tokens[i+1:i+2].copy_(_pick(logits, allowed))
+                    # Slot zero matched before replay. Later matches count only until the first miss.
+                    w = len(self.ids)
+                    self.accepted = (tokens[1:w] == self.ids[1:w]).int().cumprod(0).sum() + 1
+        finally:
+            self.runner._active_action_block = prev_block
 
     def _capture(self):
         torch = self.runner._torch
@@ -832,7 +969,8 @@ class _Camera:
         return ((x - self.mean) / self.std).view(-1, 3 * t * p * p)
 
 
-def _vision_forward(model, grid, *, use_w16a16: bool = True, counters: dict[str, Any] | None = None):
+def _vision_forward(model, grid, *, use_w16a16: bool = True, counters: dict[str, Any] | None = None,
+                    engine_cache: dict[Any, Any] | None = None):
     import torch
     from sglang.srt.models.qwen3_vl import prepare_vision_attention_metadata
 
@@ -842,7 +980,12 @@ def _vision_forward(model, grid, *, use_w16a16: bool = True, counters: dict[str,
         try:
             from ora_ora.kernels import VitW16A16SM120Engine
 
-            engine = VitW16A16SM120Engine(model, grid, mode="w16a16_v4")
+            grid_key = tuple(tuple(int(v) for v in g) for g in grid)
+            engine = engine_cache.get(grid_key) if engine_cache is not None else None
+            if engine is None:
+                engine = VitW16A16SM120Engine(model, grid, mode="w16a16_v4")
+                if engine_cache is not None:
+                    engine_cache[grid_key] = engine
             if counters is not None:
                 counters["vit_w16a16_active"] = True
 
@@ -929,6 +1072,7 @@ class _FixedAction:
         self.vision = _vision_forward(
             model.visual, self.prepared.image_grid_thw.tolist(),
             use_w16a16=runner.config.vit_w16a16, counters=runner._diag,
+            engine_cache=getattr(runner, "_vit_w16a16_cache", None),
         )
         self.ids = self.camera.tokens.to(runner.device)
         mask = self.camera.tokens == runner.policy.image_token_id
@@ -944,9 +1088,13 @@ class _FixedAction:
             embeddings = model.model.embed_tokens(self.ids)
             embeddings.index_copy_(0, self.index, images)
             batch.input_embeds[:_LIVE_ROWS].copy_(embeddings)
-            with prefill.model_context(), prefill._prefill_forward_context(
-                    batch, num_tokens=_PREFILL_BUCKET, raw_num_tokens=_LIVE_ROWS):
-                hidden = model.model(batch.input_ids, batch.mrope_positions, batch, input_embeds=batch.input_embeds)
+            runner._in_fixed_prefill = True
+            try:
+                with prefill.model_context(), prefill._prefill_forward_context(
+                        batch, num_tokens=_PREFILL_BUCKET, raw_num_tokens=_LIVE_ROWS):
+                    hidden = model.model(batch.input_ids, batch.mrope_positions, batch, input_embeds=batch.input_embeds)
+            finally:
+                runner._in_fixed_prefill = False
             logits = model.logits_processor._compute_lm_head(hidden[_LIVE_ROWS-1:_LIVE_ROWS], model.lm_head)[0]
             tokens[:1].copy_(_pick(logits, runner.allowed[0]))
             scores = logits.index_select(0, runner.allowed[0]).float()
@@ -985,11 +1133,17 @@ class _FixedAction:
             except Exception:
                 packed = False
             w8a8_prefill = None
+            w8a16_prefill = None
             if runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill:
                 try:
                     w8a8_prefill = _W8A8Prefill(runner.device, counters=runner._diag)
                 except Exception:
                     w8a8_prefill = None
+            elif not runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill:
+                try:
+                    w8a16_prefill = _W8A16Prefill(runner.device, counters=runner._diag)
+                except Exception:
+                    w8a16_prefill = None
             for module in model.model.modules():
                 method = getattr(module, "quant_method", None)
                 kind = type(method).__name__
@@ -1001,6 +1155,8 @@ class _FixedAction:
                     projection = _DualProjection()
                 elif kind == "TargetRowMethod" and w8a8_prefill is not None:
                     projection = w8a8_prefill
+                elif kind == "TargetRowMethod" and w8a16_prefill is not None:
+                    projection = w8a16_prefill
                 elif (kind == "TargetRowMethod" and not runner.config.w8a8
                       and module.weight.shape == (64, 4096)):
                     projection = _NarrowPrefill()
@@ -1079,6 +1235,9 @@ class DirectActorRunner:
         self._blocks: dict[int, _ActionBlock] = {}
         self._closed = False
         self.gdn_ring = None
+        self._in_fixed_prefill = False
+        self._active_action_block = None
+        self._vit_w16a16_cache: dict[Any, Any] = {}
         self._diag: dict[str, Any] = {
             "fixed_graph_replays": 0,
             "fixed_graph_captures": 0,
@@ -1086,7 +1245,11 @@ class DirectActorRunner:
             "w4a4_decode_hits": 0,
             "w4a4_prefill_hits": 0,
             "w8a16_decode_hits": 0,
+            "w8a16_prefill_hits": 0,
             "w8a8_prefill_hits": 0,
+            "gdn_sm120_hits": 0,
+            "gdn_sm120_prefill_hits": 0,
+            "gdn_sm120_decode_hits": 0,
             "vit_bf16_verified": False,
             "vit_w16a16_active": False,
             "vit_w16a16_hits": 0,
@@ -1133,6 +1296,7 @@ class DirectActorRunner:
         })
         self._start_worker(self._settings(serve, checkpoint))
         self._allocate()
+        self._sm120_gdn_kernels = _install_sm120_gdn_kernels(self, self._resources, counters=self._diag)
         self.fsq_decoder = FsqGpuGraphDecoder.from_policy(self.policy, device=self.device)
         self._resources.callback(self.fsq_decoder.close)
         self._jpeg = self._resources.enter_context(ThreadPoolExecutor(max_workers=3))
@@ -1156,7 +1320,8 @@ class DirectActorRunner:
             graphs["prefill"]["bs"] = sorted(set(graphs["prefill"]["bs"]) | {_PREFILL_BUCKET})
         settings.update(
             cuda_graph_config=graphs, chunked_prefill_size=16384, enable_deterministic_inference=False,
-            skip_tokenizer_init=True, one_model_vision_tail_graph=True, mm_attention_backend="fa4",
+            skip_tokenizer_init=True, one_model_vision_tail_graph=not self.config.persistent_action_graph,
+            mm_attention_backend="fa4",
             enable_mixed_chunk=True, disable_overlap_schedule=True, quantization="modelopt_fp4",
             fp4_gemm_runner_backend="flashinfer_cutlass",
         )
@@ -1408,6 +1573,10 @@ class DirectActorRunner:
 
     def _discard_fixed(self):
         if self._fixed is not None:
+            torch = getattr(self, "_torch", None)
+            device = getattr(self, "device", None)
+            if torch is not None and device is not None and hasattr(torch, "cuda"):
+                torch.cuda.synchronize(device)
             self._fixed.close()
             self._fixed = None
 
