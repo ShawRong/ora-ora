@@ -29,7 +29,7 @@ Gated DeltaNet (GDN) recurrent-state snapshot over pinned shared memory in `O(1)
 
 ## Key Contributions
 
-- **Disaggregated Thinker–Actor with `O(1)` GDN State Transfer.** The Actor owns the live 24-layer GDN state (**51.51 MB**, independent of context length) and exports it over a pipelined pinned shared-memory ring (`1.78 ms` default / `63.55 ms` chunk-hashed; `0.39 ms` export + `1.43 ms` import in live `abc-sim`, no NVLink or P2P required). FP8 and NVFP4 share the exact same snapshot layout, enabling hetero-precision pairs (`NVFP4 Actor + FP8 Thinker`).
+- **Disaggregated Thinker–Actor with `O(1)` GDN State Transfer.** The Actor owns the live 24-layer GDN state (**51.51 MB**, independent of context length) and exports it over a pipelined pinned shared-memory ring (`1.78 ms` default / `63.55 ms` chunk-hashed; `0.39 ms` export + `1.43 ms` import in live `abc-sim`, no NVLink or P2P required). **NVFP4 (`policy-nvfp4`) is the recommended flagship checkpoint** (strict `W8A16` on all 88 Attn/GDN layers + `group-16` AWQ `NVFP4` MLPs); legacy FP8 configs remain supported for compatibility.
 - **9 Packaged SM120 (`sm_120a`) Kernels — Strict `W8A16` Flagship Default.** Covers the full Ora forward pass: strict bit-exact `w4a4_decode_sm120` & tail-balanced CuTe-DSL `w4a4_prefill_sm120`, `w8a16_decode_sm120` (single + dual-projection), strict lossless `w8a16_prefill_sm120` (and opt-in `w8a8_prefill_fp16acc_sm120`), strict-BF16 `vit_w16a16_sm120`, 24-layer `gdn_sm120`, fused inter-layer `wave3_epilogue_norm_sm120` (`-1.42 ms`, 480 launches cut/turn), and strict-lossless 8-layer `attn_sm120` (`-1.02 to -1.21 ms`, 182 launches cut/turn).
 - **Persistent Conditional Action Graph (`M=4` + Post-Response `LazySuffix` + In-Graph Anti-Stall).** `DirectActor` executes a single-sync persistent CUDA Graph with zero-weight `TemporalRepeat` verification (`M=4`), hides `4.4–5.1 ms` of suffix KV/GDN commits behind robot control slack, aligns `max_text_tokens=2048` with upstream, and runs zero-overhead in-graph `prevent_repeats` + `adaptive_action_temperature` (`base=0.05`) matching upstream `serve.py`.
 - **Zero-Copy Observation & Multi-GPU Vision Extensions.** `DirectShmClient` cuts host-to-Actor observation transport to **`0.195 ms`** (`-12.3 ms` E2E vs WS+JPEG), and the zero-GIL `2+1` camera-parallel `VisionPeer` over pinned SHM + `AF_UNIX` cuts ViT latency from **`13.39 → 9.15 ms`** (`-4.25 ms`, `0.0 ms` Thinker GIL).
@@ -62,9 +62,6 @@ ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yam
 
 # Opt-in W8A8 prefill (44.82 ms Paced / 22.31 Hz; trade-off noted in Benchmarks below):
 ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --fast-w8a8-prefill
-
-# Hetero-precision 1+1 (9-kernel NVFP4 DirectActor + FP8 Thinker over pinned_shm):
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_mixed_nvfp4_fp8.yaml --actor-runner direct_actor
 ```
 
 ### Shared-weight single GPU & `1+N` robot fleets
