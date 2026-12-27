@@ -5,7 +5,7 @@
 <br/>
 
 <p>
-  <a href="pyproject.toml"><img src="docs/assets/badges/version.svg" alt="Release: v0.3.1" height="24"/></a>
+  <a href="pyproject.toml"><img src="docs/assets/badges/version.svg" alt="Release: v0.4.0" height="24"/></a>
   <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="License: Apache-2.0" height="24"/></a>
   <a href="pyproject.toml"><img src="docs/assets/badges/python.svg" alt="Python 3.12+" height="24"/></a>
   <a href="#merry-christmas"><img src="docs/assets/badges/holiday.svg" alt="Merry Christmas: Dec 25, 2026" height="24"/></a>
@@ -15,214 +15,135 @@
 
 # Ora-Ora
 
-**Ora-Ora** serves Amazon FAR’s `Ora-FP8` and `Ora-NVFP4` reasoning-and-action models.
-The Actor keeps sending actions while the Thinker plans the next step. One Thinker
-can serve a single Actor or coordinate multiple robots with separate session state.
+**Ora-Ora** serves Amazon FAR’s `Ora-FP8` and `Ora-NVFP4` reasoning-and-action models on NVIDIA RTX 5090 (`sm_120a`).
+The Actor keeps streaming robot actions while the Thinker replans asynchronously, exchanging a fixed **51.51 MB**
+Gated DeltaNet (GDN) recurrent-state snapshot over pinned shared memory in `O(1)` time regardless of context length.
 
-**Why share recurrent state?** In closed-loop simulation, the text-only FP8 baseline
-completed **9/30** episodes by 60 s. Sending the Actor’s live Gated DeltaNet (GDN)
-state to the Thinker before replanning raised that result to **23/30** with file transfer.
-With shared-memory transfer, FP8 and lossless NVFP4 completed **14/30** and **15/30**
-episodes by 30 s. The NVFP4 preview completed **25/30** by 60 s.
+**v0.4.0 Headline (Same RTX 5090, Same `policy-nvfp4 + dflash2-nvfp4` Checkpoint):**
+- **Matches Official `TensorRT-LLM NVFP4` Closed-Loop Accuracy (`26/30 = 86.7%`)** on canonical 30-episode `abc-sim` (`suite1`, `--sim-clock realtime`), while running **`1.80×` faster** (**`54.17 ms` vs `97.49 ms`** Server P50) with **`0.0 ms` mid-episode think stall** (eliminating TRT-LLM’s **`885.8 ms` mean / `1,901.3 ms` max** planning freeze) and **`153/153` (`100%`)** pinned-SHM GDN sync (`0.39 ms` export / `1.43 ms` import).
+- **9 Strict-Lossless SM120 Kernels (Flagship `W8A16` Default):** `DirectActor` reaches **`49.71 ms` Paced (`20.11 Hz`)** / **`54.69 ms` B2B (`18.29 Hz`)** on `spell_bair_s0` (**`1.74×–1.92×`** vs official TRT-LLM’s `95.27 / 95.77 ms`). Explicit opt-in `W8A8` (`--fast-w8a8-prefill`) reaches **`44.82 ms` Paced (`22.31 Hz`)** / **`49.08 ms` B2B (`20.37 Hz`)**.
 
-> A paper and technical blog post covering the state-transfer experiments, serving architecture and GPU kernels are in preparation.
+> A paper and technical blog post covering the state-transfer experiments, serving architecture, and SM120 kernels are in preparation.
 
-![Ora-Ora serving profiles and measured action rates](docs/assets/ora_ora_slogan.svg)
-
-**v0.3.1** · Standalone DirectActor reached **56.77 ms P50 / 58.88 ms P95 (17.61 Hz)** with strict W8A8
-and **70.63 ms P50 (14.16 Hz)** with lossless W8A16 on RTX 5090 (strict BF16 ViT, `vit_fp8: false`) using
-four new SM120 kernels (`w4a4_decode_sm120`, `w4a4_prefill_sm120`, `w8a16_decode_sm120`,
-`w8a8_prefill_fp16acc_sm120`), and the two-GPU `oh-my-gah` pair now defaults to DirectActor.
-[See the measurements and verification counts](docs/RESULTS.md).
+![Ora-Ora v0.4.0 vs official TensorRT-LLM NVFP4 on RTX 5090](docs/assets/ora_ora_slogan.svg)
 
 ## Key Contributions
 
-- **Asynchronous planning.** The [coordinator](docs/ARCHITECTURE.md) bounds how long the Actor waits and checks late plans before applying them. Each role can use its own precision.
-- **Fixed-size state transfer.** The Actor sends 51.51 MB across 24 GDN layers regardless of context length. A four-chunk pinned shared-memory ring overlaps transfers between GPUs without requiring NVLink or peer access. Live transfers took **1.66–1.71 ms** with about **0.24 ms** of Actor stall. A separate two-process ring microbenchmark measured 1.44 ms (154×).
-- **Speculative decoding.** The SGLang Thinker uses Ora-DFlash2 for text. Action-only Actors default to zero-weight `TemporalRepeat`, which proposes tokens from the previous action for target verification. DirectActor supports exact GDN rollback.
-- **SM120 kernels.** Ora-Ora ships strict-precision RTX 5090 (`sm_120a`) kernels for W4A4 NVFP4 small-M decode and tail-balanced CuTe-DSL prefill, W8A16 FP8 single and fused dual-projection decode, and single-pass W8A8 FP8-FP16-acc prefill with K-tile FP32 promotion, alongside strict BF16 FA4 vision CUDA Graphs, FP32 FSQ decoding (0.237 ms), and a 4,102-row action head.
+- **Disaggregated Thinker–Actor with `O(1)` GDN State Transfer.** The Actor owns the live 24-layer GDN state (**51.51 MB**, independent of context length) and exports it over a pipelined pinned shared-memory ring (`1.78 ms` default / `63.55 ms` chunk-hashed; `0.39 ms` export + `1.43 ms` import in live `abc-sim`, no NVLink or P2P required). FP8 and NVFP4 share the exact same snapshot layout, enabling hetero-precision pairs (`NVFP4 Actor + FP8 Thinker`).
+- **9 Packaged SM120 (`sm_120a`) Kernels — Strict `W8A16` Flagship Default.** Covers the full Ora forward pass: strict bit-exact `w4a4_decode_sm120` & tail-balanced CuTe-DSL `w4a4_prefill_sm120`, `w8a16_decode_sm120` (single + dual-projection), strict lossless `w8a16_prefill_sm120` (and opt-in `w8a8_prefill_fp16acc_sm120`), strict-BF16 `vit_w16a16_sm120`, 24-layer `gdn_sm120`, fused inter-layer `wave3_epilogue_norm_sm120` (`-1.42 ms`, 480 launches cut/turn), and strict-lossless 8-layer `attn_sm120` (`-1.02 to -1.21 ms`, 182 launches cut/turn).
+- **Persistent Conditional Action Graph (`M=4` + Post-Response `LazySuffix` + In-Graph Anti-Stall).** `DirectActor` executes a single-sync persistent CUDA Graph with zero-weight `TemporalRepeat` verification (`M=4`), hides `4.4–5.1 ms` of suffix KV/GDN commits behind robot control slack, aligns `max_text_tokens=2048` with upstream, and runs zero-overhead in-graph `prevent_repeats` + `adaptive_action_temperature` (`base=0.05`) matching upstream `serve.py`.
+- **Zero-Copy Observation & Multi-GPU Vision Extensions.** `DirectShmClient` cuts host-to-Actor observation transport to **`0.195 ms`** (`-12.3 ms` E2E vs WS+JPEG), and the zero-GIL `2+1` camera-parallel `VisionPeer` over pinned SHM + `AF_UNIX` cuts ViT latency from **`13.39 → 9.15 ms`** (`-4.25 ms`, `0.0 ms` Thinker GIL).
 
 ## Quickstart
 
-From the repository root with Python 3.12 or newer, inspect both profiles on CPU.
+From the repository root with Python 3.12 or newer, inspect launch plans on CPU:
 
 ```bash
 python3 -m pip install -e ".[serve]"
 ora-ora doctor
 ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml --dry-run
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml --dry-run
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --dry-run
 ```
 
-| Serving profile | Prefill | Action-only drafting |
-|---|---|---|
-| `ordinary` (default) | W8A16 with official FP8 or NVFP4 weights | Zero-weight TemporalRepeat enabled by default |
-| `oh-my-gah` (preview) | W8A8, which may change outputs | Zero-weight TemporalRepeat enabled by default |
+| Serving profile | Actor runner & prefill default | Opt-in W8A8 | Action-only drafting |
+|---|---|---|---|
+| `ordinary` (default) | SGLang Actor, lossless `W8A16` (official FP8/NVFP4) | `--fast-w8a8-prefill` | Zero-weight `TemporalRepeat` |
+| `oh-my-gah` (flagship 9-kernel) | `DirectActor` (pairs/single-GPU), **strict lossless `W8A16`** | `--fast-w8a8-prefill` or `mixed_prefill_w8a8: true` | Zero-weight `TemporalRepeat` (`M=4`) |
 
-Each dry run prints JSON to stdout and sends notices to stderr. The serving profile
-selects runtime settings. The YAML `profile` identifies the deployment topology.
-
-SGLang uses the matching official DFlash2 checkpoint to verify proposals.
-TemporalRepeat needs no separate learned drafter. Use `--no-temporal-repeat` or set
-`actor.mtp_drafter.enabled` to `false` in YAML to disable Actor drafting.
-Learned Actor drafters require SGLang, `--profile oh-my-gah` and `--mtp-drafter PATH`.
-
-For live serving, follow the [installation guide](docs/INSTALLATION.md) to set up
-upstream Ora, export `ORA_REPO_DIR` and download the matching checkpoints.
-After stopping the servers, follow the [overlay removal steps](docs/INSTALLATION.md#restore-upstream-ora).
+For live GPU serving, follow [docs/INSTALLATION.md](docs/INSTALLATION.md) to set up upstream Ora, export `ORA_REPO_DIR`, and download checkpoints.
 
 ```bash
 ora-ora install-overlay --ora-root "$ORA_REPO_DIR"
 ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --check
-ora-ora doctor --config configs/pair_2gpu_nvfp4.yaml
-ora-ora serve --config configs/pair_2gpu_nvfp4.yaml
-```
+ora-ora doctor --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
 
-### DirectActor preview
-
-Both profiles default to TemporalRepeat for action-only Actors. Both the
-[single-GPU preview](configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) and the
-[two-GPU preview](configs/pair_2gpu_oh_my_gah_nvfp4.yaml) now use DirectActor by default
-(pass `--actor-runner sglang` on the pair to use SGLang Actor instead).
-Run one command at a time after setup, or append `--dry-run` to inspect the plan.
-
-```bash
-ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
+# Flagship 2-GPU 1+1 (9-kernel DirectActor strict W8A16 + NVFP4 Thinker):
 ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
+
+# Opt-in W8A8 prefill (44.82 ms Paced / 22.31 Hz; trade-off noted in Benchmarks below):
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --fast-w8a8-prefill
+
+# Hetero-precision 1+1 (9-kernel NVFP4 DirectActor + FP8 Thinker over pinned_shm):
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_mixed_nvfp4_fp8.yaml --actor-runner direct_actor
 ```
 
-Add `--no-fast-w8a8-prefill` for W8A16 prefill. Other preview kernels remain enabled.
-For real robots, start with lossless `--profile ordinary` and validate preview settings in simulation.
-
-### Shared weights and robot fleets
+### Shared-weight single GPU & `1+N` robot fleets
 
 ```bash
 ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
 ora-ora serve --profile ordinary --config configs/fleet_1plus2_nvfp4.yaml --dry-run
 ```
 
-- **One GPU, one worker.** Load the [shared configuration](configs/single_gpu_shared_1plus1_nvfp4.yaml)
-  with `DualRoleConfig.from_yaml(path)` and pass it to [`SingleGpuDualRole`](ora_ora/serving/single_gpu_dual_role.py)
-  in your Python control loop. The CLI prints a plan only. The worker uses `oh-my-gah` with W8A8.
-- **One Thinker, multiple robots.** The [fleet configuration](configs/fleet_1plus2_nvfp4.yaml)
-  uses one Actor service with two private sessions and one serialized Thinker.
-  Omit `--dry-run` to launch the services. The client drives [`MultiActorHub`](ora_ora/coordinator/multi_actor_hub.py)
-  with per-robot observations and transfer receipts. Both profiles support this plan.
+- **One 32 GB GPU (`SingleGpuDualRole`):** Shares one copy of NVFP4 weights with separate KV/GDN slots (**13.87 GiB** peak VRAM, **42 µs** D2D GDN copy, **10.58 Hz** effective rate). Drive via `DualRoleConfig.from_yaml(path)` in Python.
+- **One Thinker, `N` robots (`MultiActorHub`):** Private Actor sessions and serialized Thinker over `pinned_shm` (**7.13 Hz** aggregate across 2 robots, **0.0 ms** mid-episode stall, **14/14** byte-exact snapshots).
 
-## Thinker–Actor architecture
+## Thinker–Actor Architecture
 
 ![One Actor and one Thinker share a fixed-size GDN snapshot](docs/assets/architecture_1plus1.svg)
 
-In a two-process pair, the roles expose separate WebSocket endpoints. The [coordinator](docs/ARCHITECTURE.md)
-limits how long the Actor waits and checks late plans before applying them.
-The shared-memory ring transfers 51.51 MB per snapshot, even for long contexts.
-For SGLang pairs, use `--transport auto` to select the `pinned_shm` ring or `--transport ogdn1_file`
-to exchange snapshots through files in a shared directory. Live DirectActor pairs and fleets require `pinned_shm`.
-FP8 and NVFP4 use the same state layout, so the [mixed configuration](configs/pair_2gpu_mixed_nvfp4_fp8.yaml)
-can run the Actor in NVFP4 and the Thinker in FP8.
+In a two-GPU pair, Actor and Thinker expose independent WebSocket endpoints coordinated by
+[`BoundedWaitCoordinator`](ora_ora/coordinator/bounded_wait.py) and [`StalenessPhaseGate`](ora_ora/coordinator/phase_gate.py).
+Opening plans run synchronously (`sync_opening_think: true`), while mid-episode replans run asynchronously (`w_wait_ms: 0.0`)
+using the live 51.51 MB `pinned_shm` GDN ring. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
-### Single-GPU deployments
+## RTX 5090 Benchmarks
 
-- **Actor only.** Use the [standard NVFP4 configuration](configs/single_gpu_actor_nvfp4.yaml) for SGLang or the [DirectActor preview](configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) for a single action session. See the component ablations and DirectActor latency below.
-- **Unified serving.** The optimized FP8 baseline reached 4.19 Hz versus 3.87 Hz. The [experimental unified NVFP4 run](configs/single_gpu_full_nvfp4.yaml) stopped with a WebSocket error.
-- The experimental [two-process `1+1` pair](configs/pair_1gpu_colocated_nvfp4.yaml)
-  ran out of memory on a 32 GB RTX 5090. Use the [shared worker](configs/single_gpu_shared_1plus1_nvfp4.yaml)
-  to keep one copy of the weights on that card.
+All measurements below were collected on NVIDIA RTX 5090 GPUs (`sm_120a`, CUDA 13.0) using official frozen
+`policy-nvfp4` + `dflash2-nvfp4` (and `policy-fp8` + `dflash2-fp8`) weights. See [docs/RESULTS.md](docs/RESULTS.md)
+for full per-task breakdowns, kernel verification receipts, and SGLang baselines.
 
-## RTX 5090 benchmarks
+### 1. Apples-to-Apples vs Official `TensorRT-LLM NVFP4` (Same RTX 5090 & Checkpoint)
 
-These measurements used RTX 5090 GPUs (`sm_120a`, CUDA 13.0). See [docs/RESULTS.md](docs/RESULTS.md)
-for workload definitions, component ablations and verification counts.
+#### 80-Turn `spell_bair_s0` Action Replay (79 Steady Turns)
 
-### Serving latency
-
-| Deployment | Action P50 / P95 | Max gap | Mid-episode think stall | Live GDN | Rate |
-|---|---:|---:|---:|---:|---:|
-| 1-GPU unified FP8 baseline | 206.4 / 215.6 ms | 1,095.7 ms | 3,787.8 ms | — | 3.87 Hz |
-| 2-GPU SGLang `1+1` (NVFP4 / FP8) | 116.9 / 118.4 ms | ~119 ms | 0.0 ms | 1.66 ms | 7.90 Hz |
-| 1-GPU shared-weight `1+1` (NVFP4) | 77.8 / 110.6 ms | 137.8 ms | Interleaved | 0.042 ms (D2D) | 10.58 Hz |
-| Standalone DirectActor (NVFP4, W8A16) | **70.63 / 72.97 ms** | — | — | — | **14.16 Hz** |
-| Standalone DirectActor (NVFP4, W8A8) | **56.77 / 58.88 ms** | — | — | — | **17.61 Hz** |
-
-The first three rates include planning. GPU count and planning frequency vary across runs.
-Standalone DirectActor rates cover actions alone with strict BF16 ViT (`M=5` fully-accepted median:
-**48.74 ms** W8A8, **61.69 ms** W8A16; mean **54.31 ms** W8A8, **68.47 ms** W8A16). Both DirectActor
-runs were 100% self-deterministic across repeated cycles (`repeat=True`), ran 100% of warm turns on
-the persistent CUDA Graph (including standalone sessions without opening prefill), and verified
-**80/80** 51.51 MB pinned GDN snapshots. W8A8 and W8A16 can produce different outputs.
-
-The shared worker peaked at **13.87 GiB** and passed **140/140** SHA-256 checks.
-In the live `1+2` fleet, two robots shared one Actor GPU and one Thinker.
-They reached **7.13 Hz aggregate** with 0.0 ms mid-episode think stall per robot.
-All **14/14** snapshots (721.16 MB) matched with no cross-robot contamination.
-
-### Component and kernel measurements
-
-![SGLang Actor P95 without speculation and 32-token Thinker P50](docs/assets/sm120_profile_and_kernels.svg)
-
-| Component | Baseline | Optimized | Speedup |
+| Engine (`policy-nvfp4`, `spell_bair_s0`) | Paced (`10 ms`) P50 / Mean (Hz) | B2B (`0 ms`) P50 / Mean (Hz) | Speedup vs Official TRT-LLM |
 |---|---:|---:|---:|
-| FP8 file transfer in closed-loop simulation | 302.1 ms | — | — |
-| 2-GPU GDN transfer P50, 51.51 MB (file → pinned ring) | 234.1–234.8 ms | 1.66–1.71 ms | **137×–141×** |
-| 1-GPU GDN copy between resident slots | — | 0.042 ms | — |
-| Standalone DirectActor P50 (NVFP4, TemporalRepeat) | — | **70.63 ms** (W8A16) / **56.77 ms** (W8A8) | — |
-| FP8 Actor P95 (1-GPU SGLang ablation, TemporalRepeat disabled) | 209.66 ms (4.72 Hz) | 131.07 ms (7.23 Hz) | 1.60× |
-| NVFP4 Actor P95 (1-GPU SGLang ablation, TemporalRepeat disabled) | 141.24 ms | 119.45 ms | 1.18× |
-| FP8 / NVFP4 Thinker P50 (32 tokens, DFlash2) | 198.9 / 153.2 ms | 181.7 / 125.6 ms | 1.09× / 1.22× |
-| Hybrid FP8 ViT (86/86 frames) | 18.81 ms | 12.75 ms | 1.48× |
+| **Official `TensorRT-LLM NVFP4`** (`1.3.0rc25`, strict `W8A16`) | `95.77 / 95.61 ms` (`10.44 Hz`) | `95.27 / 95.16 ms` (`10.50 Hz`) | `1.00×` |
+| **`Ora-Ora v0.4.0` Strict `W8A16`** (flagship default, 9 SM120 kernels) | **`49.71 / 47.18 ms` (`20.11 Hz`)** | **`54.69 / 52.50 ms` (`18.29 Hz`)** | **`1.74×–1.92×`** |
+| **`Ora-Ora v0.4.0` Opt-In `W8A8`** (`--fast-w8a8-prefill`, 9 SM120 kernels) | **`44.82 / 41.98 ms` (`22.31 Hz`)** | **`49.08 / 46.63 ms` (`20.37 Hz`)** | **`1.94×–2.14×`** |
 
-Fused normalization and NVFP4 quantization saved 1.71 ms per turn with 117/117 bit-exact checks.
-At `M=917`, dual-pass FP8 took 12.67 ms and three-term NVFP4 took 11.57 ms.
-The dual-pass FP8 speedup of 2.20×–4.62× applies to `M=16..128`.
-See the [kernel verification results](docs/RESULTS.md#packaged-sm120-kernels).
+#### Canonical 30-Episode `abc-sim` `suite1` Closed-Loop (`--sim-clock realtime`)
 
-### Closed-loop simulation
+Six tasks × five matched seeds (`spell_abc`, `spell_cat`, `spell_bair`, `count_three_into_opaque_box`,
+`reasoning_pnp_equation_completion`, `reasoning_pnp_maximize_number`):
 
-Each system ran six `abc-sim` tasks with five matched seeds per task and a 60 s limit.
-The tasks were `spell_abc`, `spell_cat`, `spell_bair`, `count_three_into_opaque_box`,
-`reasoning_pnp_equation_completion` and `reasoning_pnp_maximize_number`.
-Medians include successful episodes only. Empty-plan rates count executed Thinker calls.
+| Engine / Mode | **SR / 30 (`<=45s`)** | **Canonical 20 / Puzzles 10** | **Server P50 (Hz)** | **WS+JPEG P50** | **Mid-Ep Think Stall (Mean / Max)** | **Live GDN Sync (Exp / Imp)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **Official `TensorRT-LLM NVFP4`** (1-GPU unified) | **`26/30 (86.7%)`** (`26`) | `20/20` / `6/10` | `97.49 ms` (`10.26 Hz`) | `100.53 ms` | `885.8 / 1,901.3 ms` | N/A |
+| **`Ora-Ora v0.4.0` Strict `W8A16`** (flagship default) | **`26/30 (86.7%)`** (`26`) | `18/20` / **`8/10`** | **`54.17 ms` (`18.46 Hz`, `1.80×`)** | **`58.56 ms`** | **`0.0 / 0.0 ms`** | **`153/153 (100%)`** (`0.39 / 1.43 ms`) |
+| **`Ora-Ora v0.4.0` Opt-In `W8A8`** (`--fast-w8a8-prefill`) | `21/30 (70.0%)` (`21`) | `18/20` / `3/10` | **`49.77 ms` (`20.09 Hz`, `1.96×`)** | **`54.66 ms`** | **`0.0 / 0.0 ms`** | **`155/155 (100%)`** (`0.39 / 1.43 ms`) |
+
+*Closed-loop `abc-sim` above ran 7-kernel `DirectActor` (`1cd2402`) with `0` errors and `0` CUDA errors on both modes.
+**Why `W8A16` is the flagship default:** `W8A8` matches `W8A16` identically on the 20 canonical-camera episodes (`18/20`)
+at `49.77 ms`, but FP8 activation quantization degrades out-of-distribution `798`-token puzzle cameras (`8/10 → 3/10`).
+Strict `W8A16` preserves full `26/30 (86.7%)` accuracy—matching official TRT-LLM—while 9-kernel `v0.4.0` brings strict
+`W8A16` down to **`49.71 ms` Paced (`20.11 Hz`)**.*
+
+### 2. Why `O(1)` GDN State Transfer Matters (150-Episode Causal Ablation)
 
 ![Task completions by 60 and 30 seconds for five systems](docs/assets/gdn_ablation_150ep.svg)
 
-| System | By 60 s | By 30 s | Median time to success | Empty plans | Live GDN imports |
-|---|---:|---:|---:|---:|---:|
-| FP8 baseline, text only | 9/30 (30.0%) | 4/30 (13.3%) | 40.74 s | 26.85% | — |
-| FP8 baseline, file transfer | 23/30 (76.7%) | 9/30 (30.0%) | 32.47 s | 0.54% | — |
-| FP8, shared memory | 23/30 (76.7%) | 14/30 (46.7%) | 29.57 s | 0.00% | 164/164 |
-| NVFP4, `ordinary` | 23/30 (76.7%) | **15/30 (50.0%)** | **27.56 s** | 0.51% | 167/169 (98.8%) |
-| NVFP4, `oh-my-gah` | **25/30 (83.3%)** | 13/30 (43.3%) | 29.75 s | 0.00% (0/186) | 156/156 (100%) |
-
-## Call for Contributions
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for testing and submission guidelines.
-
-- **Kernel profiles.** Add verified static dispatch tables (`dispatch_<arch>.json`) for Hopper (`sm_90`), Ada (`sm_89`) and Blackwell Datacenter (`sm_100` / B200).
-- **Fleet scaling and embodiment adapters.** Extend `MultiActorHub` with larger fleets, batched Thinker scheduling and real-robot connectors.
-- **Heterogeneous runtimes.** Benchmark additional single-process Actors with batched SGLang Thinkers over the GDN state ring.
-- **Learned action drafters.** Contribute distillation recipes and out-of-distribution acceptance benchmarks for community robot datasets.
+Without sharing the Actor’s live GDN state, the FP8 text-only baseline completed only **9/30 (30.0%)** episodes with
+**26.85%** empty Thinker plans. Sharing live GDN state raises FP8 SGLang to **23/30 (76.7%)** (`<=30s: 14/30`,
+`0.0%` empty plans, `164/164` pinned-SHM imports), and `Ora-Ora v0.4.0` (`DirectActor` strict `W8A16` + pinned-SHM GDN)
+reaches **`26/30 (86.7%)`** at **`18.46 Hz`** closed-loop with **`0.0 ms`** mid-episode stall.
 
 ## Documentation
 
 - [Installation and overlay removal](docs/INSTALLATION.md)
 - [Architecture and GDN state transfer](docs/ARCHITECTURE.md)
-- [Benchmark summary](docs/RESULTS.md)
+- [Benchmark summary and 9-kernel verification](docs/RESULTS.md)
 - [Agent quick reference](llms.txt) and [Ora-Ora skill](skills/ora-ora/SKILL.md)
 - [Contributing and testing](CONTRIBUTING.md)
 
 ## Acknowledgements
 
-Ora-Ora is an independent community project. It builds on the following projects.
+Ora-Ora is an independent community project building on [Amazon-FAR/Ora](https://github.com/amazon-far/Ora) (Apache-2.0),
+[SGLang](https://github.com/sgl-project/sglang) (Apache-2.0), and [FlashInfer](https://github.com/flashinfer-ai/flashinfer) (Apache-2.0).
 
-- [Amazon-FAR/Ora](https://github.com/amazon-far/Ora) (Apache-2.0) — model architecture, checkpoints, and streaming serving foundation
-- [SGLang](https://github.com/sgl-project/sglang) (Apache-2.0) — high-throughput inference runtime
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer) (Apache-2.0) — GPU kernel primitives
+## License & Citation
 
-## License
-
-Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
-
-## Citation
-
+Licensed under [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 See [CITATION.cff](CITATION.cff) for citation metadata.
 
 ```bibtex

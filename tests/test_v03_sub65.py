@@ -15,7 +15,8 @@ class TestActionGraph(unittest.TestCase):
         config = runtime.DirectActorConfig("policy")
         self.assertFalse(config.fp8_fp16acc_prefill)
         self.assertEqual(config.environment()["OMNI_GDN_PREFILL_GRAPH_MAX_SEQS"], "1")
-        for kwargs in (dict(fast_w8a8_prefill=True), dict(profile="oh-my-gah"),
+        for kwargs in (dict(fast_w8a8_prefill=True),
+                       dict(profile="oh-my-gah", fast_w8a8_prefill=True),
                        dict(persistent_action_graph=False), dict(temporal_repeat=False),
                        dict(lazy_suffix=False)):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):

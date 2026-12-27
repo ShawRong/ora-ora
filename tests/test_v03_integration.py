@@ -62,7 +62,7 @@ class TestDeploymentPlans(unittest.TestCase):
             self.assertEqual(plan["gdn_bridge"]["shm_root"], "/dev/shm/ora_ora_gdn")
             self.assertEqual(plan["thinker"]["max_text_tokens"], 96)
             self.assertEqual([plan[role]["gpu_id"] for role in ("actor", "thinker")], [1, 6])
-            self.assertEqual(plan["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "0" if profile == "ordinary" else "1")
+            self.assertEqual(plan["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "0")
             self.assertTrue(plan["actor"]["mtp_enabled"])
             self.assertEqual(plan["actor"]["env"]["ORA_MTP_DRAFTER_CKPT"], "temporal_repeat")
             self.assertNotIn("DFLASH_ACTION_SKIP", plan["thinker"]["env"])

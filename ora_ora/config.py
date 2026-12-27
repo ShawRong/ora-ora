@@ -324,8 +324,9 @@ def _serving_pythonpath(serve_script: str, preview: bool) -> str:
 
 def _profile_notice(preview: bool, w8a8: bool) -> str | None:
     if preview:
-        mode = "W8A8" if w8a8 else "W8A16"
-        return f"oh-my-gah experimental preview uses {mode} prefill. Preview kernels may change outputs."
+        if w8a8:
+            return "oh-my-gah preview with opt-in W8A8 prefill. Outputs may differ from lossless W8A16."
+        return "oh-my-gah preview uses strict lossless W8A16 prefill (9 SM120 kernels)."
     if w8a8:
         return "ordinary with W8A8 prefill override. Outputs may differ from lossless W8A16."
     return None
@@ -594,7 +595,7 @@ class DeploymentConfig:
                 raise ValueError("direct_actor supports one client and only the temporal_repeat drafter")
             if self.thinker.enabled and self.gdn_bridge.gdn_mode != "off" and self.gdn_bridge.transport != "pinned_shm":
                 raise ValueError("direct_actor requires pinned_shm for live GDN transfer")
-        w8a8 = (preview or self.actor.mixed_prefill_w8a8) if fast_w8a8_prefill is None else fast_w8a8_prefill
+        w8a8 = (bool(self.actor.mixed_prefill_w8a8) if preview else False) if fast_w8a8_prefill is None else bool(fast_w8a8_prefill)
         profile_env = {
             "ORA_PROFILE": runtime_profile,
             "ORA_MIXED_PREFILL_W8A8": "1" if w8a8 else "0",

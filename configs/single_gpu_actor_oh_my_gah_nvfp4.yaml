@@ -1,4 +1,6 @@
-# Single-session DirectActor preview. Use --actor-runner sglang for DFlash verification.
+# Single-session 9-kernel DirectActor (--profile oh-my-gah).
+# Defaults to strict lossless W8A16; pass --fast-w8a8-prefill (or mixed_prefill_w8a8: true) for opt-in W8A8.
+# Use --actor-runner sglang for SGLang + DFlash verification.
 name: single_gpu_actor_oh_my_gah_nvfp4
 profile: P1_actor_1gpu
 target_arch: sm_120a
@@ -13,6 +15,7 @@ actor:
   precision: nvfp4
   checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
   fsq_decode_gpu: true
+  mixed_prefill_w8a8: false
   vit_fp8: false
   fused_norm_nvfp4: true
   fp8_dual_pass: true

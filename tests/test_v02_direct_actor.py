@@ -26,8 +26,13 @@ assert before == dict(os.environ)
                        cwd=Path(__file__).resolve().parents[1], check=True)
 
     def test_precision_is_explicit_and_consistent(self):
-        for profile, expected in (("ordinary", "0"), ("oh-my-gah", "1")):
-            env = runtime.DirectActorConfig("policy", profile=profile).environment()
+        # Flagship v0.4.0 default: strict lossless W8A16 unless fast_w8a8_prefill=True is requested.
+        for profile, fast_w8a8, expected in (
+            ("ordinary", None, "0"),
+            ("oh-my-gah", None, "0"),
+            ("oh-my-gah", True, "1"),
+        ):
+            env = runtime.DirectActorConfig("policy", profile=profile, fast_w8a8_prefill=fast_w8a8).environment()
             self.assertEqual(env["ORA_MIXED_PREFILL_W8A8"], expected)
             self.assertEqual(env["ORA_MIXED_W8A8_PREFILL"], expected)
             self.assertEqual(env["SGLANG_DISABLE_SILU_FP4_QUANT_FUSION"], "1")

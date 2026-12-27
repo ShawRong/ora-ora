@@ -44,7 +44,7 @@ class DualRoleConfig:
         return _ActorConfig(
             self.checkpoint, profile="oh-my-gah", max_context_tokens=self.actor_context_tokens,
             thinker_context_tokens=self.thinker_context_tokens, mem_fraction=self.mem_fraction_static,
-            enable_gdn_ring=False,
+            enable_gdn_ring=False, fast_w8a8_prefill=True,
         )
 
 

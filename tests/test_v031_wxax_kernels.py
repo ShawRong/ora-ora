@@ -109,7 +109,9 @@ class TestV031WxAxKernels(unittest.TestCase):
         plan = cfg.build_launch_plan(runtime_profile="oh-my-gah")
         self.assertEqual(plan["actor"]["runner_mode"], "direct_actor")
         self.assertEqual(plan["actor"]["cmd"][1:3], ["-m", "ora_ora.serving.direct_actor_runtime"])
-        self.assertEqual(plan["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "1")
+        self.assertEqual(plan["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "0")
+        plan_w8a8 = cfg.build_launch_plan(runtime_profile="oh-my-gah", fast_w8a8_prefill=True)
+        self.assertEqual(plan_w8a8["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "1")
         self.assertIsNotNone(plan["thinker"])
         self.assertIn("--dflash", plan["thinker"]["cmd"])
 

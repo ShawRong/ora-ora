@@ -1,4 +1,7 @@
-# NVFP4 Actor and FP8 Thinker share the same GDN snapshot layout.
+# Hetero-precision 1+1 pair: NVFP4 Actor + FP8 Thinker share the exact same 51.51 MB GDN snapshot layout.
+# Works with SGLang Actor (--profile ordinary) OR 9-kernel NVFP4 DirectActor + FP8 Thinker:
+#   ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_mixed_nvfp4_fp8.yaml --actor-runner direct_actor
+# (or set `runner_mode: direct_actor` and `max_clients: 1` under `actor:` below).
 name: pair_2gpu_mixed_nvfp4_fp8
 profile: P2_pair_2gpu
 target_arch: sm_120a
@@ -19,6 +22,7 @@ actor:
   gdn_prefill_graph: false
   opt_kernels: true
   fsq_decode_gpu: true
+  mixed_prefill_w8a8: false
   # Lossless, target-verified TemporalRepeat requires no learned drafter weights.
   mtp_drafter:
     enabled: true

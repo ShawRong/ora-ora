@@ -1,151 +1,105 @@
-# Ora-Ora benchmark summary
+# Ora-Ora v0.4.0 Benchmark Summary
 
-These results cover the [README benchmarks](../README.md) on RTX 5090 GPUs with CUDA 13.0.
-The optimized pairs use both runtime and kernel optimizations.
+All measurements below were collected on NVIDIA RTX 5090 GPUs (`sm_120a`, CUDA 13.0) using frozen official
+`policy-nvfp4` + `dflash2-nvfp4` (and `policy-fp8` + `dflash2-fp8`) weights.
 
-## NVFP4 serving and replay verification
+## 1. Apples-to-Apples vs Official `TensorRT-LLM NVFP4`
 
-The measurements cover three workloads. DirectActor reports a single Actor's rate,
-the shared worker includes planning, and the fleet rate combines both robots.
+### 80-Turn `spell_bair_s0` Action Replay (Same RTX 5090 & Checkpoint)
 
-### DirectActor
+Measured over 79 steady-state turns after warmup and graph capture (2×80 B2B `0 ms` slack and 80-turn `10 ms` paced):
 
-[DirectActor](../ora_ora/serving/direct_actor_runtime.py) serves one action session.
-`TemporalRepeat` proposes tokens from the previous action without separate drafter weights.
-The target verifies the block. If it rejects a token, DirectActor restores the GDN state
-at the end of the accepted prefix. `LazySuffix` flushes deferred tokens before the next
-turn or state export.
-
-| Standalone Actor prefill | Action P50 | Action P95 | Action Mean | `M=5` Full P50 | Actor rate |
-|---|---:|---:|---:|---:|---:|
-| Strict W8A8 (`--profile oh-my-gah`) | **56.77 ms** | **58.88 ms** | **54.31 ms** | **48.74 ms** (`n=50`) | **17.61 Hz** |
-| Lossless W8A16 (`--no-fast-w8a8-prefill`) | **70.63 ms** | **72.97 ms** | **68.47 ms** | **61.69 ms** (`n=44`) | **14.16 Hz** |
-
-The persistent action graph reduced stream synchronizations from **9.5 to 1 per turn**, keeps the
-vision encoder in **strict BF16** (`vit_fp8: false`, verified at startup and graph capture), and wires
-all four v0.3.1 strict-precision SM120 kernels (`w4a4_decode_sm120`, `w4a4_prefill_sm120`,
-`w8a16_decode_sm120` single + fused `dual_qkvz_ba`, and `w8a8_prefill_fp16acc_sm120` when W8A8 prefill
-is active) alongside fused normalization/NVFP4 quantization. Standalone action sessions without an
-opening prefill (`resident_tokens=0`) also enter the persistent action graph from turn 1 (`20/20` warm
-turns replayed on graph, `56.50 ms` warm P50), and `debug_fields=True` preserves persistent-graph replay
-via lightweight runtime diagnostics counters.
-
-| Replay verification (v0.3.1 packaged DirectActor, 2×80 turns) | W8A8 (`oh-my-gah`) | Lossless W8A16 |
-|---|---:|---:|
-| Cross-cycle self-determinism (`repeat`) | **100% (`True`)** | **100% (`True`)** |
-| Valid pinned GDN snapshots (`51,511,296` bytes, 24 layers) | **80/80** | **80/80** |
-| Strict BF16 ViT verified (`ORA_VIT_FP8=0`) | **Yes** | **Yes** |
-| Warm persistent CUDA Graph coverage (`generic_prefill_fallbacks`) | **100% (`0`)** | **100% (`0`)** |
-| `w4a4_decode_sm120` + `w4a4_prefill_sm120` + `w8a16_decode_sm120` active | **Yes** | **Yes** |
-| `w8a8_prefill_fp16acc_sm120` active | **Yes** | Off (W8A16) |
-
-W8A8 and W8A16 can produce different outputs. Both the [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml)
-and the [two-GPU preview](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml) default to DirectActor under `--profile oh-my-gah`.
-
-### Shared-weight `1+1` on one 32 GB RTX 5090
-
-The two-process deployment ran out of memory. The [shared worker](../ora_ora/serving/single_gpu_dual_role.py)
-kept one copy of the NVFP4 weights and separate KV and GDN slots for the two roles.
-Peak VRAM was **13.87 GiB** with the [single-GPU configuration](../configs/single_gpu_shared_1plus1_nvfp4.yaml).
-The in-VRAM device-to-device copy of 51.51 MB took **0.042 ms (42 µs)**.
-The run recorded 100% SHA-256 agreement and zero cross-contamination in **140/140** checks.
-The copy timing excludes verification.
-
-| One-GPU measurement | Monolithic FP8 baseline | Shared NVFP4 `1+1` | Change |
-|---|---:|---:|---:|
-| Effective action rate | 3.87 Hz | **10.58 Hz** | 2.73× |
-| Maximum inter-action gap | 1,095.7 ms | **137.80 ms** | −87.4% |
-
-The shared worker recorded **77.8 ms P50 / 110.6 ms P95** action latency.
-The comparison includes differences in precision and scheduling.
-
-### Multi-robot `1+N`
-
-In the live [`1+2` configuration](../configs/fleet_1plus2_nvfp4.yaml),
-[MultiActorHub](../ora_ora/coordinator/multi_actor_hub.py) serialized requests to one
-Thinker on GPU 6. Each robot had its own Actor session, transfer sequence and phase gate.
-
-| Robot | Task | Mid-episode think stall |
-|---|---|---:|
-| `robot_0` | `spell_bair` | 0.0 ms |
-| `robot_1` | `spell_cat` | 0.0 ms |
-
-All **14/14 snapshots (721.16 MB)** matched byte for byte with zero cross-robot
-contamination. Two Actors time-sharing one Actor GPU produced **7.13 Hz aggregate**.
-The stall measurement covers time spent waiting for mid-episode plans. The hub
-waits synchronously for opening plans.
-
-## SGLang serving baselines
-
-For the unified and disaggregated baselines, servers processed recorded observations
-from `spell_bair` (seed 0) as fast as possible.
-The pairs used asynchronous planning and W8A16 prefill.
-
-| Deployment (Actor / Thinker) | Action P50 / P95 | Max gap | Total mid-episode planning stall | Effective rate |
+| Engine (`policy-nvfp4`, `spell_bair_s0`) | Paced (`10 ms`) P50 / Mean (Hz) | B2B (`0 ms`) P50 / Mean (Hz) | Repeat / GDN Audit | Speedup vs Official TRT-LLM |
 |---|---:|---:|---:|---:|
-| One GPU, unified FP8 (baseline) | 206.4 / 215.6 ms | 1,095.7 ms | 3,787.8 ms | 3.87 Hz |
-| One GPU, unified FP8 (optimized) | 189.9 / 197.1 ms (`-18.5 ms` P95) | 1,016.2 ms | 3,592.2 ms | 4.19 Hz (`1.08×`) |
-| Two GPUs, FP8 / FP8 | 129.9 / 131.4 ms | ~132 ms | 0.0 ms | 7.15 Hz |
-| Two GPUs, NVFP4 / NVFP4 | 117.5 / 118.9 ms | ~120 ms | 0.0 ms | 7.86 Hz |
-| Two GPUs, NVFP4 / FP8 | 116.9 / 118.4 ms | ~119 ms | 0.0 ms | 7.90 Hz |
+| **Official `TensorRT-LLM NVFP4`** (`1.3.0rc25`, `--precision mixed`) | `95.77 / 95.61 ms` (`10.44 Hz`) | `95.27 / 95.16 ms` (`10.50 Hz`) | WS+JPEG `98.40 / 98.29 ms` | `1.00×` |
+| **`Ora-Ora v0.4.0` Strict `W8A16`** (flagship default, 9 SM120 kernels) | **`49.71 / 47.18 ms` (`20.11 Hz`)** | **`54.69 / 52.50 ms` (`18.29 Hz`)** | `repeat=True`, `80/80` GDN | **`1.74×–1.92×`** |
+| **`Ora-Ora v0.4.0` Opt-In `W8A8`** (`--fast-w8a8-prefill`, 9 SM120 kernels) | **`44.82 / 41.98 ms` (`22.31 Hz`)** | **`49.08 / 46.63 ms` (`20.37 Hz`)** | `repeat=True`, `80/80` GDN | **`1.94×–2.14×`** |
 
-The unified run had 75–77 actions and 19–20 planning calls. Each pair ran 80 actions and six planning calls.
-The rates reflect both GPU count and planning frequency. The unified NVFP4 run stopped with a WebSocket error.
+- **9-Kernel Verification (`DirectActor`):** Both modes verified `399/399` warm persistent CUDA Graph replays (`100%` warm coverage), `80/80` valid finite `51,511,296`-byte pinned GDN snapshots, `20/20` standalone `resident_tokens=0` warm replays (`52.14 ms` W8A16 / `49.14 ms` W8A8), `9/9` (`54`-turn) mid-episode replan stress with `0` errors, and strict BF16 ViT verified (`vit_bf16_verified=True`).
+- **Why Paced (`10 ms`) beats B2B (`0 ms`):** `DirectActor` uses `M=4` gated verification plus post-response `LazySuffix`, hiding `4.4–5.1 ms` of suffix KV/GDN commits behind real robot control slack while also avoiding back-to-back thermal/power throttling.
 
-## Component latency and ablations
+### Canonical 30-Episode `abc-sim` `suite1` Closed-Loop (`--sim-clock realtime`)
 
-The single-GPU SGLang Actor ablation disabled speculation to isolate kernel latency.
-The Thinker used DFlash2 for 32 tokens. The GDN row measures live transfers between two GPUs.
+Six tasks × five matched seeds (`spell_abc`, `spell_cat`, `spell_bair`, `count_three_into_opaque_box`,
+`reasoning_pnp_equation_completion`, `reasoning_pnp_maximize_number`), identical `abc-sim` preset:
 
-| Component | Baseline | Optimized |
-|---|---:|---:|
-| Actor P95, FP8 | 209.66 ms | 131.07 ms |
-| Actor P95, NVFP4 | 141.24 ms | 119.45 ms |
-| Thinker P50, FP8 | 198.9 ms | 181.7 ms |
-| Thinker P50, NVFP4 | 153.2 ms | 125.6 ms |
-| GDN transfer P50, all pairs | 234.1–234.8 ms | 1.66–1.71 ms |
+| Engine / Mode | **SR / 30 (`<=30s / <=45s`)** | **Server P50 (Hz)** | **WS+JPEG P50** | **Mid-Ep Think Stall (Mean / Max)** | **Empty Plans** | **Live GDN Sync (Exp / Imp P50)** | **Errors** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Official `TRT-LLM NVFP4`** (1-GPU unified, `25.13 GiB` VRAM) | **`26/30 (86.7%)`** (`24 / 26`) | `97.49 ms` (`10.26 Hz`) | `100.53 ms` | `885.8 / 1,901.3 ms` | `0.00%` | N/A | `0` |
+| **`Ora-Ora v0.4.0` Strict `W8A16`** (flagship default, 2-GPU `1+1`) | **`26/30 (86.7%)`** (`15 / 26`) | **`54.17 ms` (`18.46 Hz`)** | **`58.56 ms`** | **`0.0 / 0.0 ms`** | `0.55%` (`1/186`) | **`153/153 (100%)`** (`0.394 / 1.427 ms`) | **`0`** |
+| **`Ora-Ora v0.4.0` Opt-In `W8A8`** (`--fast-w8a8-prefill`, 2-GPU `1+1`) | `21/30 (70.0%)` (`14 / 21`) | **`49.77 ms` (`20.09 Hz`)** | **`54.66 ms`** | **`0.0 / 0.0 ms`** | `0.00%` (`0/188`) | **`155/155 (100%)`** (`0.385 / 1.426 ms`) | **`0`** |
 
-The live transfers matched every 51.51 MB snapshot. The Actor stalled for about 0.24 ms per transfer.
-The pinned ring was 137×–141× faster than file transfer in these two-GPU runs.
-The shared worker's 0.042 ms copy stays on one GPU.
+**Per-Task Closed-Loop Breakdown:**
 
-## Packaged SM120 kernels
+| Task (5 seeds each) | Official `TRT-LLM NVFP4` | `Ora-Ora v0.4.0` Strict `W8A16` | `Ora-Ora v0.4.0` Opt-In `W8A8` |
+|---|---:|---:|---:|
+| `spell_abc` | `5/5` | `4/5` | `4/5` |
+| `spell_cat` | `5/5` | **`5/5`** | **`5/5`** |
+| `spell_bair` | `5/5` | `4/5` | `4/5` |
+| `count_three_into_opaque_box` | `5/5` | **`5/5`** | **`5/5`** |
+| `reasoning_pnp_equation_completion` | `3/5` | **`3/5`** | `2/5` |
+| `reasoning_pnp_maximize_number` | `3/5` | **`5/5`** | `1/5` |
+| **Total** | **`26/30 (86.7%)`** | **`26/30 (86.7%)`** | `21/30 (70.0%)` |
 
-All kernels below passed 4-mode `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`, `synccheck`) with zero errors and 100× CUDA Graph buffer-swap replay checks.
+*Both `Ora-Ora v0.4.0` closed-loop runs above used the 7-kernel `DirectActor` stack with `max_text_tokens=2048`,
+in-graph anti-stall (`prevent_repeats=True`, `adaptive_action_temperature=True`, `base=0.05`), and `w_wait_ms=0.0`.
+In a controlled 10-episode ablation (`spell_abc` + `spell_cat`), adding in-graph anti-stall raised `DirectActor`
+from **`3/10 (30%)`** to **`10/10 (100%)`** at `54.37 ms` with zero latency overhead.
+`W8A8` matches `W8A16` on canonical-camera tasks (`18/20`) at `49.77 ms` (`20.09 Hz`), but FP8 activation quantization
+affects out-of-distribution `798`-token puzzle cameras (`8/10 → 3/10`), making strict `W8A16` the flagship default.*
 
-| Kernel | Measurement | Verification |
+> **Hetero-Precision 9-Kernel Runs (In Progress):** 30-episode `abc-sim suite1` evaluations pairing the 9-kernel
+> `DirectActor` NVFP4 Actor (`W8A16` and `W8A8`) with an `FP8` Thinker over `pinned_shm` are currently running and
+> will be added to this table upon completion.
+
+## 2. Transport, Vision, Single-GPU Shared & Multi-Robot Measurements
+
+| Subsystem | Measurement | Verification |
 |---|---|---|
-| [Strict W4A4 NVFP4 small-M decode](../ora_ora/kernels/w4a4_decode_sm120.py) | `M=1`: 96.5% GDDR7 peak (`32.74 µs` gate\_up); `M=5`: 96.3% peak (`32.82 µs` gate\_up, `18.60 µs` down) | Bit-exact (`max_abs=0.0`, `rel_l2=0.0`, `cos=1.0`), zero workspace/atomics |
-| [Strict W4A4 NVFP4 prefill](../ora_ora/kernels/w4a4_prefill_sm120.py) | Two-phase tail-balanced CuTe-DSL (`256×128×128`), 91.32% TC active (`-2.12 ms/turn` isolated vs FlashInfer CUTLASS) | Bit-exact (`max_abs=0.0`, `rel_l2=0.0`, `cos=1.0`), 128/128 graph-captured hits |
-| [Strict W8A16 FP8 single & dual-proj decode](../ora_ora/kernels/w8a16_decode_sm120.py) | Up to 90.4% GDDR7 peak; fused `in_proj_qkvz + in_proj_ba` dual projection | `rel_l2 <= 5.7e-5`, `cos=1.00000000` vs FP64 reference |
-| [Strict W8A8 FP8-FP16-acc prefill](../ora_ora/kernels/w8a8_prefill_fp16acc_sm120.py) | **−3.63 ms/turn** across 88 Ora prefill layers (`12.33 → 8.70 ms`, 82.25% TC active) | `rel_l2 <= 0.0013`, `cos >= 0.999999` vs CUTLASS W8A8 FP32-acc |
-| [Hybrid FP8 ViT (opt-in, off by default)](../ora_ora/kernels/vit_fp8_sm120.py) | 18.81 → 12.75 ms (1.48×); disabled by default (`vit_fp8: false`) in v0.3.1 | 86/86 frames, minimum cosine similarity 0.999085 |
-| [Fused SiLU+AWQ+NVFP4 and GemmaRMSNorm+NVFP4](../ora_ora/kernels/fused_norm_nvfp4_sm120.py) | −1.71 ms/turn | 117/117 bit-exact checks |
-| [Zero-repack dual-pass FP8](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 12.67 ms at `M=917`, 2.20×–4.62× at `M=16..128` | Maximum relative L2 error 0.0018 |
-| [Single-GEMM three-term NVFP4](../ora_ora/kernels/fp8_fp16acc_sm120.py) | 11.57 ms at `M=917` | — |
+| **Zero-copy SHM observations** ([`DirectShmClient`](../ora_ora/serving/direct_shm_transport.py)) | **`0.195 ms`** IPC (**`-12.3 ms`** E2E vs WS+JPEG) | Slot sequence, generation, and optional checksum checks |
+| **Pipelined `PinnedShm` GDN ring** ([`gdn_transport_ring.py`](../ora_ora/serving/gdn_transport_ring.py)) | **`1.78 ms`** default / **`63.55 ms`** chunk-hashed (`0.394 ms` export + `1.427 ms` import in live `abc-sim`) | `153/153` (`100%`) W8A16 & `155/155` (`100%`) W8A8 finite `51.51 MB` snapshots |
+| **Zero-GIL `2+1` camera-parallel `VisionPeer`** ([`vision_peer.py`](../ora_ora/serving/vision_peer.py)) | **`13.39 → 9.15 ms`** (`-4.25 ms` ViT), **`0.0 ms`** Thinker GIL | Pinned SHM + `AF_UNIX`, strict BF16 parity |
+| **1-GPU shared-weight `1+1`** ([`SingleGpuDualRole`](../ora_ora/serving/single_gpu_dual_role.py)) | **`10.58 Hz`** (`2.73×` vs monolithic FP8 `3.87 Hz`), **`137.8 ms`** max gap (`-87.4%`), **`13.87 GiB`** peak VRAM | `0.042 ms` (`42 µs`) D2D copy, `140/140` SHA-256 checks |
+| **2-GPU `1+2` multi-robot fleet** ([`MultiActorHub`](../ora_ora/coordinator/multi_actor_hub.py)) | **`7.13 Hz`** aggregate across 2 robots, **`0.0 ms`** mid-episode stall/robot | `14/14` byte-exact snapshots (`721.16 MB`), zero cross-robot leakage |
 
-The [SM120 dispatch table](../ora_ora/serving/dispatch_sm120.json) lists per-shape
-measurements for the selected kernels. Some alternatives were slower in CUDA Graphs.
-Relative to the default backend, NVFP4 MLP prefill at `M=1133` ran at 0.9649× with
-`cute-dsl`, and GDN prefill ran at 0.4727× with FlashInfer 0.7.8. FP8 row GEMM
-ran at 0.48× for large-N prefill and 0.89× for `M=5, N=64`. The `b12x` NVFP4
-prefill result was inconclusive (0.8717× in isolation and 1.0174× in a graph).
+## 3. Packaged SM120 Kernels (All 9 Kernels)
 
-## Closed-loop simulation
+Every packaged SM120 kernel passed 4-mode `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`, `synccheck` = `0/0/0/0`),
+`100×` CUDA Graph buffer-swap replay, and dual-stream concurrency checks on RTX 5090 (`sm_120a`):
 
-Each `abc-sim` run used the same six tasks and five seeds per task, with a 60-second limit.
+| # | Kernel | Role & Performance | Parity / Precision |
+|---|---|---|---|
+| 1 | [`w4a4_decode_sm120`](../ora_ora/kernels/w4a4_decode_sm120.py) | 64L NVFP4 MLP small-M decode (`M=1`: 96.5% GDDR7 peak, `32.7 µs`; `M=5`: 96.3% peak) | Bit-exact (`max_abs=0.0`, `cos=1.0`), zero workspace |
+| 2 | [`w4a4_prefill_sm120`](../ora_ora/kernels/w4a4_prefill_sm120.py) | 64L NVFP4 MLP tail-balanced CuTe-DSL prefill (`91.3%` TC, `-2.12 ms/t`) | Bit-exact (`max_abs=0.0`, `cos=1.0`) |
+| 3 | [`w8a16_decode_sm120`](../ora_ora/kernels/w8a16_decode_sm120.py) | 88L FP8 single & fused dual-proj (`qkvz+ba`) decode (`90.4%` GDDR7 peak) | `rel_l2 <= 5.7e-5`, `cos=1.00000000` vs FP64 |
+| 4 | [`w8a16_prefill_sm120`](../ora_ora/kernels/w8a16_prefill_sm120.py) | **Flagship default:** 88L strict lossless W8A16 prefill (wide + Split-K narrow-N + pre-scaled FP16) | Strict lossless W8A16 (`cos >= 0.999993`) |
+| 5 | [`w8a8_prefill_fp16acc_sm120`](../ora_ora/kernels/w8a8_prefill_fp16acc_sm120.py) | **Opt-in (`--fast-w8a8-prefill`):** 88L W8A8 FP16-acc prefill w/ K-tile FP32 promo (`-3.63 ms/t`, `82.3%` TC) | `rel_l2 <= 0.0013`, `cos >= 0.999999` vs CUTLASS W8A8 |
+| 6 | [`vit_w16a16_sm120`](../ora_ora/kernels/vit_w16a16_sm120.py) | Strict BF16/FP16 ViT: H16816 TMA GEMM + FA4 D=72 + QK-RoPE + split-K Add+LN (`vit_fp8=false`) | Strict BF16 ViT verified (`cos >= 0.99999`) |
+| 7 | [`gdn_sm120`](../ora_ora/kernels/gdn_sm120.py) | 24L Gated DeltaNet fused chunk-HO / KKT-WU prefill & single-token decode | Strict lossless parity vs reference GDN |
+| 8 | [`wave3_epilogue_norm_sm120`](../ora_ora/kernels/wave3_epilogue_norm_sm120.py) | Fused `SiLU*Mul+NVFP4` & `Add+RMSNorm+Quant` (`-1.42 ms/t`, **480 launches cut/turn**) | Bit-exact `SiLU*Mul+NVFP4` & residual (`0` pad-SF bytes) |
+| 9 | [`attn_sm120`](../ora_ora/kernels/attn_sm120.py) | 8L Full-Attention fusion: `QK-Norm+MRoPE+KV-Append` + split-KV decode/prefill (`-1.02 to -1.21 ms/t`, **182 launches cut/turn**) | Strict lossless (`min_cos >= 0.999991` vs FI / `0.999997` vs FP32) |
 
-| System | Success by 60 s | Success by 30 s | Median time to success | Empty plans | Live GDN imports |
+*(Additional opt-in/legacy kernels retained: [`fused_norm_nvfp4_sm120.py`](../ora_ora/kernels/fused_norm_nvfp4_sm120.py) `-1.71 ms/t` `117/117` bit-exact, [`fp8_fp16acc_sm120.py`](../ora_ora/kernels/fp8_fp16acc_sm120.py), and opt-in [`vit_fp8_sm120.py`](../ora_ora/kernels/vit_fp8_sm120.py) off by default.)*
+
+## 4. Historical SGLang Baselines & 150-Episode GDN Ablation
+
+### SGLang Replay Baselines (`spell_bair_s0`)
+
+| Deployment (Actor / Thinker) | Action P50 / P95 | Max gap | Mid-episode stall | Effective rate |
+|---|---:|---:|---:|---:|
+| 1-GPU unified FP8 baseline | `206.4 / 215.6 ms` | `1,095.7 ms` | `3,787.8 ms` | `3.87 Hz` |
+| 1-GPU unified FP8 optimized | `189.9 / 197.1 ms` | `1,016.2 ms` | `3,592.2 ms` | `4.19 Hz` |
+| 2-GPU SGLang `1+1` (FP8 / FP8) | `129.9 / 131.4 ms` | `~132 ms` | `0.0 ms` | `7.15 Hz` |
+| 2-GPU SGLang `1+1` (NVFP4 / NVFP4) | `117.5 / 118.9 ms` | `~120 ms` | `0.0 ms` | `7.86 Hz` |
+| 2-GPU SGLang `1+1` (NVFP4 / FP8) | `116.9 / 118.4 ms` | `~119 ms` | `0.0 ms` | `7.90 Hz` |
+
+### Closed-Loop `abc-sim` GDN Causal Ablation (30 Episodes Each)
+
+| System | Success by 60 s | Success by 30 s | Median TTS | Empty plans | Live GDN imports |
 |---|---:|---:|---:|---:|---:|
-| Baseline FP8, text only | 9/30 | 4/30 | 40.74 s | 26.85% | — |
-| Baseline FP8, file transfer | 23/30 | 9/30 | 32.47 s | 0.54% | — |
-| Ora-Ora FP8, shared memory | 23/30 | 14/30 | 29.57 s | 0.00% | 164/164 |
-| Ora-Ora NVFP4, ordinary | 23/30 | 15/30 | 27.56 s | 0.51% | 167/169 (98.8%) |
-| Ora-Ora NVFP4, preview | 25/30 | 13/30 | 29.75 s | 0.00% | 156/156 (100%) |
-
-Medians include successful episodes only. Empty-plan rates use executed Thinker calls.
-Both NVFP4 runs used shared memory. The preview completed **23/30 (76.7%)** episodes
-by 45 s, produced **0/186** empty plans and imported **156/156** GDN snapshots.
-The file-backed FP8 run measured 302.1 ms per live transfer.
-
-Full ablations and methodology will appear in the upcoming paper and technical blog.
+| FP8 SGLang, text only | `9/30` (`30.0%`) | `4/30` | `40.74 s` | `26.85%` | — |
+| FP8 SGLang, file transfer | `23/30` (`76.7%`) | `9/30` | `32.47 s` | `0.54%` | — |
+| FP8 SGLang, `pinned_shm` | `23/30` (`76.7%`) | `14/30` | `29.57 s` | `0.00%` | `164/164` |
+| NVFP4 SGLang, `ordinary` | `23/30` (`76.7%`) | `15/30` | `27.56 s` | `0.51%` | `167/169` (`98.8%`) |
+| NVFP4 SGLang, `oh-my-gah` | `25/30` (`83.3%`) | `13/30` | `29.75 s` | `0.00%` | `156/156` (`100%`) |
+| **NVFP4 `DirectActor` Strict `W8A16` (v0.4.0 default)** | **`26/30` (`86.7%`)** | **`15/30`** | **`26.57 s`** | **`0.55%`** | **`153/153` (`100%`)** |

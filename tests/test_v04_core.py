@@ -426,6 +426,66 @@ class TestV04CoreIntegrations(unittest.TestCase):
         self.assertEqual(draft_buf[1:], [2, 3, 4, 10])
         self.assertEqual(runner._repeat_slot, 2)
 
+    def test_09_v040_release_version_strict_w8a16_default_and_hetero_direct_actor(self) -> None:
+        import io
+        import json
+        import tempfile
+        from ora_ora import __version__
+        from ora_ora.cli import main as cli_main
+        from ora_ora.config import load_deployment_config
+        from ora_ora import kernels
+
+        self.assertEqual(__version__, "0.4.0")
+        # All 9 SM120 kernel entry points are exported cleanly from ora_ora.kernels
+        for sym in (
+            "w4a4_decode_mm_fp4_sm120",
+            "w4a4_prefill_sm120",
+            "w8a16_decode_sm120",
+            "w8a16_prefill_linear_sm120",
+            "w8a8_prefill_linear_fp16acc",
+            "VitW16A16SM120Engine",
+            "gdn_decode_sm120",
+            "fused_silu_mul_nvfp4_quant_sm120",
+            "attn_sm120_forward",
+        ):
+            self.assertIn(sym, kernels.__all__)
+
+        repo_root = Path(__file__).resolve().parents[1]
+        configs_dir = repo_root / "configs"
+
+        # Flagship pair_2gpu_oh_my_gah_nvfp4 defaults to strict W8A16 (ORA_MIXED_PREFILL_W8A8=0)
+        cfg = load_deployment_config(configs_dir / "pair_2gpu_oh_my_gah_nvfp4.yaml")
+        self.assertFalse(cfg.actor.mixed_prefill_w8a8)
+        plan_default = cfg.build_launch_plan(runtime_profile="oh-my-gah")
+        self.assertEqual(plan_default["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "0")
+        self.assertEqual(plan_default["actor"]["runner_mode"], "direct_actor")
+
+        # YAML mixed_prefill_w8a8: true works as explicit opt-in under oh-my-gah, never under ordinary
+        with tempfile.TemporaryDirectory() as td:
+            y = Path(td) / "optin.yaml"
+            y.write_text("actor:\n  mixed_prefill_w8a8: true\n", encoding="utf-8")
+            for profile, expected in (("ordinary", "0"), ("oh-my-gah", "1")):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf), patch("sys.stderr", io.StringIO()):
+                    rc = cli_main(["serve", "--profile", profile, "--config", str(y), "--dry-run"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue())["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], expected)
+
+        # Hetero-precision pair_2gpu_mixed_nvfp4_fp8 supports DirectActor NVFP4 + FP8 Thinker
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("sys.stderr", io.StringIO()):
+            rc = cli_main([
+                "serve", "--profile", "oh-my-gah",
+                "--config", str(configs_dir / "pair_2gpu_mixed_nvfp4_fp8.yaml"),
+                "--actor-runner", "direct_actor", "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        mixed_plan = json.loads(buf.getvalue())
+        self.assertEqual(mixed_plan["actor"]["runner_mode"], "direct_actor")
+        self.assertEqual(mixed_plan["actor"]["precision"], "nvfp4")
+        self.assertEqual(mixed_plan["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "0")
+        self.assertEqual(mixed_plan["thinker"]["precision"], "fp8")
+
 
 if __name__ == "__main__":
     unittest.main()

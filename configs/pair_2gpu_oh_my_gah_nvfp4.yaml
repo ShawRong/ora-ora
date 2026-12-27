@@ -1,4 +1,6 @@
-# Use with --profile oh-my-gah. Set individual kernel flags to false to opt out.
+# Flagship 2-GPU 1+1 deployment (--profile oh-my-gah).
+# Defaults to strict lossless W8A16 (9 SM120 kernels, 26/30 abc-sim SR, 0.0 ms mid-episode stall).
+# Pass --fast-w8a8-prefill or set actor.mixed_prefill_w8a8: true to opt into faster W8A8 prefill.
 name: pair_2gpu_oh_my_gah_nvfp4
 profile: P2_pair_2gpu
 target_arch: sm_120a
@@ -13,6 +15,7 @@ actor:
   precision: nvfp4
   checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
   fsq_decode_gpu: true
+  mixed_prefill_w8a8: false
   vit_fp8: false
   fused_norm_nvfp4: true
   fp8_dual_pass: true

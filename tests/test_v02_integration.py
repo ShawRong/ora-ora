@@ -69,7 +69,7 @@ class TestLaunch(unittest.TestCase):
         self.assertNotIn("ORA_MTP_DRAFTER_CKPT", plan["thinker"]["env"])
         self.assertIn("/opt/models/dflash2-nvfp4", plan["thinker"]["cmd"])
         for role in (actor, plan["thinker"]):
-            self.assertEqual(role["env"]["ORA_MIXED_PREFILL_W8A8"], "1")
+            self.assertEqual(role["env"]["ORA_MIXED_PREFILL_W8A8"], "0")
             self.assertEqual(role["env"]["ORA_VIT_FP8"], "0")
             self.assertEqual(role["env"]["ORA_FUSED_NORM_NVFP4"], "1")
             self.assertEqual(role["env"]["ORA_FP8_DUAL_PASS"], "1")

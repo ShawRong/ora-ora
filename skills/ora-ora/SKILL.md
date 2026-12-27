@@ -1,18 +1,18 @@
 ---
 name: ora-ora
-description: Deploy, benchmark, or accelerate amazon-far/Ora on NVIDIA RTX 5090 / Blackwell GPUs with Ora-Ora disaggregated Thinker-Actor serving, O(1) GDN state ring, and SM120 kernels.
+description: Deploy, benchmark, or accelerate amazon-far/Ora on NVIDIA RTX 5090 / Blackwell GPUs with Ora-Ora v0.4.0 disaggregated Thinker-Actor serving, O(1) GDN state ring, and 9 SM120 kernels.
 ---
 
-# Ora-Ora v0.3.1
+# Ora-Ora v0.4.0
 
-Run commands from the Ora-Ora checkout. For a CPU plan, install the CLI and append
-`--dry-run` to a launch below. For GPU serving, use Linux, Python 3.12, CUDA 13.0
-and the upstream Ora SGLang environment in [Installation](../../docs/INSTALLATION.md).
+Run commands from the Ora-Ora checkout. For a CPU launch plan, install the CLI and append
+`--dry-run` to any command below. For GPU serving, use Linux, Python 3.12, CUDA 13.0, and the
+upstream Ora SGLang environment in [Installation](../../docs/INSTALLATION.md).
 
-## Prepare NVFP4 serving
+## Prepare NVFP4 Serving
 
-Check out `amazon-far/Ora` at `851ec44c128d8507c576c1036290cf78af5b2fad` in `../Ora`.
-Activate its SGLang environment before installing Ora-Ora.
+Check out `amazon-far/Ora` at `851ec44c128d8507c576c1036290cf78af5b2fad` in `../Ora` and
+activate its SGLang environment before installing Ora-Ora.
 
 ```bash
 export ORA_REPO_DIR="$PWD/../Ora" ORA_MODEL_DIR="$PWD/models"
@@ -20,97 +20,75 @@ python3 -m pip install -e ".[serve]"
 ora-ora install-overlay --ora-root "$ORA_REPO_DIR"
 ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --check
 ./scripts/download_models.sh --precision nvfp4
-ora-ora doctor --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
+ora-ora doctor --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
 ```
 
-## Choose a profile
+## Choose a Profile & Precision
 
-- Start real robots with `--profile ordinary`, official weights and lossless W8A16 prefill.
-- Test `--profile oh-my-gah` in simulation first. W8A8 prefill and preview kernels can change outputs.
-  For DirectActor, add `--no-fast-w8a8-prefill` to select W8A16 while retaining preview kernels.
-- Both profiles default to zero-weight, target-verified TemporalRepeat for action-only Actors.
-  SGLang uses the matching official DFlash2 checkpoint. Disable Actor drafting with
-  `--no-temporal-repeat` or set `actor.mtp_drafter.enabled` to `false` in YAML.
-  Learned Actor drafters require SGLang, `--profile oh-my-gah` and `--mtp-drafter PATH`.
+- **Flagship default (`W8A16`, strict lossless):** Both `--profile ordinary` (SGLang) and
+  `--profile oh-my-gah` (9-kernel `DirectActor`) default to **strict lossless `W8A16`** prefill,
+  strict BF16 ViT (`vit_fp8: false`), zero-weight target-verified `TemporalRepeat` (`M=4` +
+  post-response `LazySuffix`), `max_text_tokens=2048`, and in-graph anti-stall (`prevent_repeats=True`,
+  `adaptive_action_temperature=True`, `base=0.05`).
+- **Opt-in `W8A8`:** Pass `--fast-w8a8-prefill` (or set `actor.mixed_prefill_w8a8: true` in an
+  `oh-my-gah` YAML) for `44.82 ms` Paced (`22.31 Hz`). Note that FP8 activation quantization can
+  reduce accuracy on out-of-distribution camera layouts (`21/30` vs `26/30` under strict `W8A16`).
+- Disable Actor drafting with `--no-temporal-repeat` or `actor.mtp_drafter.enabled: false`.
 
-Inspect the dry-run JSON for GPU assignments, checkpoints and endpoints. Use the same
-profile and config with `doctor` before serving. Launch one configuration at a time.
+## Two GPUs, Flagship `1+1` Pair
 
-## One GPU, Actor only
-
-Use the first command for ordinary serving or the second for a single DirectActor session.
-Supply plans externally if needed.
+GPU 0 runs the 9-kernel `DirectActor` and GPU 1 runs `Thinker + DFlash2` over `pinned_shm`.
 
 ```bash
-ora-ora serve --profile ordinary --config configs/single_gpu_actor_nvfp4.yaml
-ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
-```
-
-## Two GPUs, one Actor and one Thinker
-
-The pair uses GPU 0 for actions and GPU 1 for planning. Use a [coordinator](../../docs/ARCHITECTURE.md)
-to drive both WebSockets and request GDN transfers. Keep `pinned_shm` for live DirectActor pairs and fleets.
-The `oh-my-gah` pair defaults to DirectActor; pass `--actor-runner sglang` to benchmark the SGLang Actor instead.
-
-```bash
-ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
+# Same-precision NVFP4 + NVFP4 (flagship strict W8A16):
 ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
+
+# Hetero-precision NVFP4 DirectActor + FP8 Thinker (shared 51.51 MB GDN layout):
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_mixed_nvfp4_fp8.yaml --actor-runner direct_actor
+
+# Standard SGLang 1+1 (lossless W8A16):
+ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
 ```
 
-## One GPU, shared-weight `1+1`
+## One GPU, Actor Only or Shared-Weight `1+1`
 
 ```bash
+# Single-GPU 9-kernel DirectActor (strict W8A16):
+ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
+
+# Single-GPU shared-weight 1+1 plan (13.87 GiB VRAM, 42 us D2D GDN, 10.58 Hz; Python API):
 ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
 ```
 
-Use this [shared worker](../../ora_ora/serving/single_gpu_dual_role.py) when both roles must
-fit on one 32 GB card. It requires the W8A8 preview. The CLI provides a plan only.
-Set the plan's `env` before starting your Python process, including the overlay in `PYTHONPATH`.
-Load the [YAML](../../configs/single_gpu_shared_1plus1_nvfp4.yaml) with `DualRoleConfig.from_yaml(path)`.
-Use `SingleGpuDualRole(config)` as a context manager on one thread. Call `start_replan`
-when idle and `tick` to publish an action before each slice of Thinker decoding.
+For `SingleGpuDualRole`, load `configs/single_gpu_shared_1plus1_nvfp4.yaml` with
+`DualRoleConfig.from_yaml(path)` and drive `start_replan` / `tick` in your Python control loop.
 
-## Two GPUs, `1+N` fleet
+## Two GPUs, `1+N` Fleet
 
 ```bash
 ora-ora serve --profile ordinary --config configs/fleet_1plus2_nvfp4.yaml --dry-run
 ```
 
-Check the [fleet plan](../../configs/fleet_1plus2_nvfp4.yaml) for GPU 1 (two Actor sessions)
-and GPU 6 (one serialized Thinker). Remove `--dry-run` to start the services.
-Import [`MultiActorHub`](../../ora_ora/coordinator/multi_actor_hub.py) from `ora_ora.coordinator`
-in the client. Create one hub per episode with the robot count, Thinker callback,
-`shm_root` and `ring_slots` from the plan. Apply `max_text_tokens` in the Thinker callback.
-For device exports, supply an `export` callback and return the matching import receipt
-with the Thinker result. Poll each robot before dispatching its next plan.
+Launch without `--dry-run` and drive [`MultiActorHub`](../../ora_ora/coordinator/multi_actor_hub.py)
+with private per-robot sessions (`7.13 Hz` aggregate, `0.0 ms` mid-episode stall, `14/14` snapshots).
 
-## RTX 5090 reference measurements
+## RTX 5090 Reference Measurements (`v0.4.0` vs Official `TRT-LLM NVFP4`)
 
-| [DirectActor](../../ora_ora/serving/direct_actor_runtime.py) | P50 | P95 | Mean | `M=5` Full P50 | Rate |
+| Engine / Mode (`policy-nvfp4 + dflash2-nvfp4`) | `spell_bair_s0` Paced / B2B | 30-ep `abc-sim` SR | Closed-Loop Server P50 | Mid-Ep Think Stall | Live GDN Sync |
 |---|---:|---:|---:|---:|---:|
-| Strict W8A8 (`oh-my-gah`) | 56.77 ms | 58.88 ms | 54.31 ms | 48.74 ms | 17.61 Hz |
-| Lossless W8A16 | 70.63 ms | 72.97 ms | 68.47 ms | 61.69 ms | 14.16 Hz |
+| **Official `TRT-LLM NVFP4`** (`1.3.0rc25`, 1-GPU) | `95.77 / 95.27 ms` | **`26/30 (86.7%)`** | `97.49 ms` (`10.26 Hz`) | `885.8 / 1,901.3 ms` | N/A |
+| **`Ora-Ora v0.4.0` Strict `W8A16`** (9-kernel default) | **`49.71 / 54.69 ms`** (`20.1 Hz`) | **`26/30 (86.7%)`** | **`54.17 ms` (`18.46 Hz`)** | **`0.0 / 0.0 ms`** | `153/153` (`0.39 / 1.43 ms`) |
+| **`Ora-Ora v0.4.0` Opt-In `W8A8`** (`--fast-w8a8-prefill`) | **`44.82 / 49.08 ms`** (`22.3 Hz`) | `21/30 (70.0%)` | **`49.77 ms` (`20.09 Hz`)** | **`0.0 / 0.0 ms`** | `155/155` (`0.39 / 1.43 ms`) |
 
-- Both DirectActor runs kept strict BF16 ViT (`vit_fp8: false`), were 100% self-deterministic across
-  repeated cycles (`repeat=True`), ran 100% of warm turns on the persistent CUDA Graph (including
-  standalone sessions without opening prefill), and verified 80/80 valid 51.51 MB pinned GDN snapshots,
-  wiring `w4a4_decode_sm120`, `w4a4_prefill_sm120`, `w8a16_decode_sm120` (single + fused dual projection),
-  and `w8a8_prefill_fp16acc_sm120` (under W8A8).
-  Stream syncs fell from 9.5 to 1 per turn. Check each precision against its own reference.
-- Shared-weight `1+1` avoided the two-process OOM and peaked at 13.87 GiB.
-  The 51.51 MB D2D copy took 0.042 ms (42 µs). SHA-256 matched in 100% of checks,
-  with zero contamination in 140/140 checks. The pair reached 10.58 Hz (2.73× the
-  monolithic FP8 baseline of 3.87 Hz). Maximum gap fell from 1,095.7 ms to 137.80 ms (−87.4%).
-- Live `1+2` used `robot_0` (`spell_bair`) and `robot_1` (`spell_cat`) with one Thinker on GPU 6.
-  All 14/14 snapshots (721.16 MB) matched byte for byte with zero cross-robot contamination.
-  Both robots recorded 0.0 ms mid-episode think stall. Two Actors time-sharing one Actor GPU
-  delivered 7.13 Hz aggregate.
+- **9 SM120 Kernels:** `w4a4_decode_sm120`, `w4a4_prefill_sm120`, `w8a16_decode_sm120`, `w8a16_prefill_sm120`,
+  `w8a8_prefill_fp16acc_sm120` (opt-in), `vit_w16a16_sm120`, `gdn_sm120`, `wave3_epilogue_norm_sm120`, `attn_sm120`.
+- **Additional Transports:** `DirectShmClient` (`0.195 ms` IPC, `-12.3 ms` E2E vs WS+JPEG); zero-GIL `2+1`
+  `VisionPeer` (`13.39 → 9.15 ms`, `-4.25 ms`, `0.0 ms` Thinker GIL).
 
-## Verify and restore
+## Restore Upstream Ora
 
-Replay the same observations after warmup. Compare action P50/P95, maximum gap,
-planning stalls and GDN matches against the corresponding [results](../../docs/RESULTS.md).
-Report closed-loop success separately. Check actions and snapshots before switching profiles on hardware.
+After stopping servers, restore upstream files with:
 
-After stopping both roles, restore upstream files with
-`ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --uninstall`.
+```bash
+ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --uninstall
+```

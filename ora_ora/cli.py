@@ -185,7 +185,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if args.w_wait_ms is not None:
         cfg.w_wait_ms = float(args.w_wait_ms)
     # A YAML setting alone must never switch ordinary serving to W8A8.
-    cfg.actor.mixed_prefill_w8a8 = False
+    if args.profile == "ordinary":
+        cfg.actor.mixed_prefill_w8a8 = False
 
     serve_script = _resolve_serve_script(args)
     try:
@@ -340,8 +341,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Inspect (--dry-run) or launch Actor/Thinker serving processes")
     p_serve.add_argument(
         "--profile", choices=RUNTIME_PROFILES, default="ordinary",
-        help="ordinary (default) uses lossless W8A16. oh-my-gah enables preview kernels and W8A8. "
-             "Both default to target-verified TemporalRepeat for action-only Actors.",
+        help="ordinary (default) uses lossless W8A16 with SGLang. oh-my-gah enables 9-kernel DirectActor/SM120 "
+             "serving (defaulting to strict lossless W8A16; pass --fast-w8a8-prefill to opt into W8A8).",
     )
     p_serve.add_argument("--config", type=Path, default=None, help="Path to YAML deployment config")
     p_serve.add_argument("--precision", choices=VALID_PRECISIONS, default=None, help="Shared Actor+Thinker precision override")
@@ -360,8 +361,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--transport", choices=VALID_TRANSPORTS, default=None, help="GDN StateConnector transport")
     p_serve.add_argument("--w-wait-ms", type=float, default=None, help="Mid-episode bounded wait ms (0 = pure async)")
     p_serve.add_argument("--fast-w8a8-prefill", action=argparse.BooleanOptionalAction,
-                         help="Override NVFP4 prefill. ordinary defaults to W8A16 and oh-my-gah defaults to W8A8. "
-                              "Use --no-fast-w8a8-prefill for W8A16.")
+                         help="Opt into W8A8 NVFP4 prefill. Both ordinary and oh-my-gah default to strict lossless "
+                              "W8A16 prefill; pass --fast-w8a8-prefill (or mixed_prefill_w8a8: true in oh-my-gah YAML) for W8A8.")
     p_serve.add_argument("--wait-ready", action="store_true", help="Wait for Actor port readiness before launching Thinker (always on in 1-GPU co-located mode)")
     p_serve.add_argument("--ready-timeout", type=float, default=300.0, help="Seconds to wait for Actor TCP readiness in serialized startup")
     p_serve.add_argument("--ora-root", default=None, help="Path to upstream amazon-far/Ora checkout (or $ORA_REPO_DIR)")

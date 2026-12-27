@@ -70,7 +70,7 @@ class DirectActorConfig:
 
     @property
     def w8a8(self) -> bool:
-        return self.profile == "oh-my-gah" if self.fast_w8a8_prefill is None else self.fast_w8a8_prefill
+        return bool(self.fast_w8a8_prefill) if self.fast_w8a8_prefill is not None else False
 
     # Export before Python startup if the Ora overlay is loaded by sitecustomize.
     def environment(self) -> dict[str, str]:

@@ -468,7 +468,7 @@ def main(runner_cls, config_cls):
         enable_gdn_ring=os.environ.get("ORA_GDN_TRANSPORT") == "pinned_shm",
         ring_slots=int(os.environ.get("ORA_GDN_RING_SLOTS", "4")),
         verify_checksum=os.environ.get("ORA_GDN_VERIFY_CHECKSUM") == "1",
-        fast_w8a8_prefill=os.environ.get("ORA_MIXED_PREFILL_W8A8", "1") == "1",
+        fast_w8a8_prefill=os.environ.get("ORA_MIXED_PREFILL_W8A8", "0") == "1",
         vit_w16a16=os.environ.get("ORA_VIT_W16A16", "1") == "1",
         verify_width=int(os.environ.get("ORA_VERIFY_WIDTH", "4")),
         post_response_suffix=os.environ.get("ORA_POST_RESPONSE_SUFFIX", "1") == "1",

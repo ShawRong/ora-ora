@@ -185,7 +185,7 @@ class TestConfigAndCli(unittest.TestCase):
         self.assertEqual(plan["runtime_profile"], "oh-my-gah")
         self.assertIn("oh-my-gah", err.getvalue())
         self.assertIn("preview", err.getvalue().lower())
-        self.assertIn("W8A8", err.getvalue())
+        self.assertIn("W8A16", err.getvalue())
         self.assertIn(plan["deployment_notice"], err.getvalue())
         self.assertTrue(plan["gpu_topology"]["serialized_startup_required"])
         self.assertTrue(plan["actor"]["mtp_enabled"])
@@ -193,7 +193,7 @@ class TestConfigAndCli(unittest.TestCase):
         for role in ("actor", "thinker"):
             env = plan[role]["env"]
             self.assertEqual(env["ORA_PROFILE"], "oh-my-gah")
-            self.assertEqual(env["ORA_MIXED_PREFILL_W8A8"], "1")
+            self.assertEqual(env["ORA_MIXED_PREFILL_W8A8"], "0")
             self.assertEqual(env["SGLANG_DISABLE_SILU_FP4_QUANT_FUSION"], "1")
             self.assertEqual(env["ORA_GDN_VERIFY_CHECKSUM"], "1")
 
