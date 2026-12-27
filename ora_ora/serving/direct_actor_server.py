@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import math
 import os
 import sys
@@ -13,6 +14,16 @@ from ora_ora.serving.direct_shm_transport import DirectShmReceiver, ShmObservati
 from ora_ora.serving.mtp_action_drafter import is_temporal_repeat
 from ora_ora.serving.overlay_hooks import install_fast_host_jpeg_hook, wrap_streaming_server_cls
 from ora_ora.serving.vision_peer import DEFAULT_VISION_PEER_DEADLINE_MS
+
+
+def _serialize_debug_field(v: Any) -> str | int | float | bool | None:
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    if isinstance(v, (list, tuple)):
+        return ",".join(map(str, v))
+    if isinstance(v, dict):
+        return json.dumps(v, sort_keys=True)
+    return str(v)
 
 
 def _extract_shm_handle(obj: Any) -> ShmObservationHandle | None:
@@ -326,7 +337,7 @@ class DirectBackend:
                 "server.turn_ms": result.total_ms,
                 "server.resident_tokens": self.runner.resident_tokens,
                 "server.verified_steps": result.verified_steps,
-                **{f"server.{k}": v for k, v in diag.items()},
+                **{f"server.{k}": _serialize_debug_field(v) for k, v in diag.items()},
             }
             yield BackendDebugEvent(fields=fields)
         cfg = getattr(self.runner, "config", None)

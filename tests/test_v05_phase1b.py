@@ -676,5 +676,16 @@ class TestFixedPrefix(unittest.TestCase):
                 self.runner.close()
 
 
+class TestDirectActorDebugFieldSerialization(unittest.TestCase):
+    def test_serialize_debug_field_coerces_non_scalars_for_wire_protocol(self):
+        from ora_ora.serving.direct_actor_server import _serialize_debug_field
+
+        self.assertEqual(_serialize_debug_field([3632, 417, 143, 62, 144]), "3632,417,143,62,144")
+        self.assertEqual(_serialize_debug_field((1, 2, 3)), "1,2,3")
+        self.assertEqual(_serialize_debug_field({"b": 2, "a": 1}), '{"a": 1, "b": 2}')
+        for scalar in (None, True, 42, 3.14, "ok"):
+            self.assertEqual(_serialize_debug_field(scalar), scalar)
+
+
 if __name__ == "__main__":
     unittest.main()
