@@ -116,7 +116,7 @@ def _mp_shm_bench_consumer(shm_name: str, num_frames: int, ctrl_conn: Any) -> No
                 timeout_s=5.0,
             ) as handle:
                 # Touch one byte per camera + state to prove mapped pages are live
-                _ = sum(int(memoryview(img)[0]) for img in handle.images)
+                _ = sum(int(memoryview(img).cast("B")[0]) for img in handle.images)
                 _ = handle.state.nbytes
             ctrl_conn.send(seq)
     finally:
@@ -151,6 +151,20 @@ def _mp_compressed_pipe_consumer(num_frames: int, data_conn: Any) -> None:
 
 
 class TestDirectShmImportAndSpec(unittest.TestCase):
+    def test_related_receiver_does_not_double_unregister_owner(self) -> None:
+        code = """
+from ora_ora.serving.direct_shm_transport import DirectShmRing, ShmObsSpec, make_shm_name
+spec = ShmObsSpec(shm_name=make_shm_name("ora_track"), camera_keys=("top",), camera_shapes=((2, 2, 3),))
+with DirectShmRing(spec, create=True):
+    with DirectShmRing.attach(spec.shm_name) as receiver:
+        assert receiver.spec == spec
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-S", "-c", code],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True,
+        )
+        self.assertNotIn("resource_tracker", result.stderr)
+
     def test_stdlib_only_import_without_site_packages(self) -> None:
         code = """
 import os, sys
@@ -492,6 +506,7 @@ class TestServerAndCameraIntegration(unittest.TestCase):
             # Swapped camera keys must be rejected.
             camera.camera_keys = ("left_wrist", "top", "right_wrist")
             self.assertFalse(camera.fill(handle))
+            host_slots.clear()  # The list stub holds views, unlike the real copying buffer.
 
         # Verify DirectActorRunner.step_action_shm synchronizes CUDA event BEFORE releasing SHM slot.
         runner = runtime.DirectActorRunner.__new__(runtime.DirectActorRunner)
@@ -525,7 +540,7 @@ class TestServerAndCameraIntegration(unittest.TestCase):
             ),
         )
         fake_fixed = Mock(prefix=(100, 20), stream=7)
-        fake_fixed.camera.fill.return_value = True
+        fake_fixed.camera.fill = lambda _obs: True  # Avoid retaining SHM arrays in Mock.call_args.
         fake_result = runtime.DirectStepResult([1, 2, 3, 4, 5], [0.0] * 20, 4.2, True, 0, 5)
         fake_fixed.run.return_value = fake_result
         runner._fixed = fake_fixed

@@ -742,10 +742,16 @@ class DirectShmRing:
             self._shm.close()
         finally:
             if self._unlink_on_close:
+                # Before track=False, an attached receiver can unregister the owner
+                # from their shared tracker. Restore its set entry before unlink.
+                legacy_tracker = os.name == "posix" and not _SHM_SUPPORTS_TRACK
+                if legacy_tracker:
+                    resource_tracker.register(self._shm._name, "shared_memory")
                 try:
                     self._shm.unlink()
                 except FileNotFoundError:
-                    pass
+                    if legacy_tracker:
+                        resource_tracker.unregister(self._shm._name, "shared_memory")
 
     def __enter__(self) -> DirectShmRing:
         return self

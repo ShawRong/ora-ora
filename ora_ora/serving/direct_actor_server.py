@@ -12,6 +12,7 @@ from typing import Any, Sequence
 from ora_ora.serving.direct_shm_transport import DirectShmReceiver, ShmObservationHandle
 from ora_ora.serving.mtp_action_drafter import is_temporal_repeat
 from ora_ora.serving.overlay_hooks import install_fast_host_jpeg_hook, wrap_streaming_server_cls
+from ora_ora.serving.vision_peer import DEFAULT_VISION_PEER_DEADLINE_MS
 
 
 def _extract_shm_handle(obj: Any) -> ShmObservationHandle | None:
@@ -471,6 +472,9 @@ def main(runner_cls, config_cls):
         fast_w8a8_prefill=os.environ.get("ORA_MIXED_PREFILL_W8A8", "0") == "1",
         vit_w16a16=os.environ.get("ORA_VIT_W16A16", "1") == "1",
         verify_width=int(os.environ.get("ORA_VERIFY_WIDTH", "4")),
+        target_rooted_verify=os.environ.get("ORA_TARGET_ROOTED_VERIFY") == "1",
+        vision_peer_socket=os.environ.get("ORA_VISION_PEER_SOCKET") or None,
+        vision_peer_deadline_ms=float(os.environ.get("ORA_VISION_PEER_DEADLINE_MS", DEFAULT_VISION_PEER_DEADLINE_MS)),
         post_response_suffix=os.environ.get("ORA_POST_RESPONSE_SUFFIX", "1") == "1",
         max_text_tokens=int(getattr(args, "max_text_tokens", 2048)),
         prevent_repeats=os.environ.get("ORA_PREVENT_REPEATS", "1") == "1",

@@ -239,6 +239,9 @@ _SERVE_PATCHES: list[tuple[str, str, str]] = [
     {OVERLAY_MARKER_START}
     if os.environ.get("ORA_FAST_HOST_PIPE", "0") == "1" and args.action_only and os.environ.get("ORA_SKIP_DETOKENIZER", "1") == "1":
         settings["skip_tokenizer_init"] = True
+    if os.environ.get("ORA_VISION_PEER_SOCKET") and (args.think_only or os.environ.get("ORA_VISION_PEER_SERVER") == "1"):
+        from ora_ora.serving.overlay_hooks import configure_vision_peer
+        configure_vision_peer(policy, shapes)
     {OVERLAY_MARKER_END}""",
     ),
     (

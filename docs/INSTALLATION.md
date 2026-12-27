@@ -91,6 +91,28 @@ ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nv
 ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --dry-run
 ```
 
+### Optional DirectActor experiments
+
+All three options are off by default. Use the two-GPU preview with matching vision weights
+for camera sharing. If the overlay predates this feature, reinstall it from the saved backups
+with `ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --force` before starting either role.
+
+| Environment variable | Effect |
+|---|---|
+| `ORA_VISION_PEER_SOCKET` | Set a unique writable Unix socket path per pair, such as `/dev/shm/ora-vision.sock`. The Thinker owns this socket and the adjacent `.shm` file. The Actor owns the `.reply` socket. |
+| `ORA_VISION_PEER_DEADLINE_MS` | Set a finite positive peer budget in milliseconds. The default is 12.0, including camera staging and local launch. An unavailable, busy, late or invalid peer triggers a full local encode. |
+| `ORA_TARGET_ROOTED_VERIFY=1` | Use the target's first action token followed by the previous draft's slots 1–3 for M=4. Cold starts and a repeat guard inside the draft still skip verification. M=5 is unchanged. |
+| `ORA_HOST_TIMING_BREAKDOWN=1` | Report the latest fixed turn's `camera_fill_us`, `prep_us`, `graph_submit_us`, `sync_us` and `post_us` in `runner.diagnostics()`. Submission includes any peer wait. Sync includes remaining device execution. |
+
+The first three settings also map to `vision_peer_socket`, `vision_peer_deadline_ms` and
+`target_rooted_verify` on `DirectActorConfig` or under `actor` in YAML. The launcher forwards
+the socket to the Thinker. With the server's mixed camera defaults the peer prepares a separate
+450×600 RGB layout for each fixed-graph camera. An incompatible layout stays local.
+During a replan the Actor skips dispatch until the scheduler is idle.
+Check `vision_peer_offloads` and `vision_peer_fallbacks` for outcomes. The latter includes
+`vision_peer_busy_skips`. Index `verify_accept_hist` by the accepted prefix length, including zero.
+`rooted_verify_hits` counts verified turns whose first token changed.
+
 ## State transfer and deployment options
 
 Live DirectActor pairs and fleets require `pinned_shm`. SGLang pairs support

@@ -104,6 +104,10 @@ def _merge_role_env(role_env: dict[str, str]) -> dict[str, str]:
     env.pop("DFLASH_SHORT_BLOCK", None)
     env.pop("DFLASH_ACTION_SKIP", None)
     env.pop("MIXED_DRAFT_CALIBRATION", None)
+    # Only the resolved DirectActor pair may inherit the peer endpoint and role.
+    for key in ("ORA_VISION_PEER_SOCKET", "ORA_VISION_PEER_DEADLINE_MS", "ORA_VISION_PEER_SERVER",
+                "ORA_VISION_PEER_LAYOUT", "ORA_TARGET_ROOTED_VERIFY", "ORA_HOST_TIMING_BREAKDOWN"):
+        env.pop(key, None)
     for flag in PREVIEW_KERNELS:
         env.pop("ORA_" + flag.upper(), None)
     existing_pp = env.get("PYTHONPATH", "")

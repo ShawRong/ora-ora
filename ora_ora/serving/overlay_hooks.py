@@ -1069,10 +1069,129 @@ def _install_opt_kernel_hooks() -> None:
     register_post_import_patch("dflash_serving_patches", _patch_dflash_serving_patches_module)
 
 
+# Pass only the frontend's verified camera layout to the spawned model worker.
+def configure_vision_peer(policy: Any, shapes: Any) -> None:
+    from ora_ora.serving.vision_peer import DEFAULT_CAM_SHAPE
+
+    os.environ.pop("ORA_VISION_PEER_LAYOUT", None)
+    if len(shapes) != 3 or policy.hidden_size != 4096:
+        return
+    # The server advertises mixed robot sizes. Fixed-graph clients declare equal sizes.
+    shape = shapes[2] if shapes[0] == shapes[1] == shapes[2] else DEFAULT_CAM_SHAPE
+    try:
+        encoder = policy.encoder
+        if shape not in encoder._cuda_image_shapes:
+            import numpy as np
+
+            encoder._process_image_cuda(np.zeros(shape, dtype=np.uint8))
+        route = encoder._cuda_image_shapes.get(shape)
+        if not isinstance(route, tuple):
+            return
+        grid, patch, temporal, merge = route
+        os.environ["ORA_VISION_PEER_LAYOUT"] = json.dumps({
+            "shape": shape, "grid": grid.tolist(), "patch": int(patch),
+            "temporal": int(temporal), "merge": int(merge),
+            "stats": [list(map(float, values)) for values in policy.adapter._image_stats],
+        })
+    except Exception as exc:
+        logger.warning("VisionPeer camera layout unavailable, retaining local vision: %s", exc)
+
+
+class _PeerEncoder:
+    # The scheduler owns the Thinker's visual weights and an independent replay stream.
+    def __init__(self, visual, shape, grid, patch, temporal, merge, stats):
+        import torch
+        from ora_ora.serving.direct_actor_runtime import _CameraPixels, _record, _vision_forward, verify_strict_bf16_vit
+        from ora_ora.serving.vision_peer import VisionPeerSpec
+
+        verify_strict_bf16_vit(visual)
+        _, height, width = grid[0]
+        self.spec = VisionPeerSpec(tuple(shape), (height * width // (merge * merge), 4096))
+        self.device = visual.device
+        with torch.inference_mode(), torch.cuda.device(self.device):
+            self.pixels = _CameraPixels(grid, patch, temporal, merge, stats, self.device)
+            self.forward, self.backend = _vision_forward(visual, grid)
+            self.host = torch.zeros((1, *shape), device="cpu", dtype=torch.uint8, pin_memory=True)
+            self.out = torch.empty(self.spec.emb_shape, device=self.device, dtype=torch.bfloat16)
+            self.graph = _record(lambda: self.out.copy_(self.forward(self.pixels(self.host))), keep_graph=False)
+            self.stream = torch.cuda.Stream(device=self.device)
+            self.stream.wait_stream(torch.cuda.current_stream())
+
+    def __call__(self, shm, backend):
+        import torch
+
+        if backend != self.backend:
+            raise ValueError("VisionPeer encoder backend mismatch")
+        with torch.inference_mode(), torch.cuda.device(self.device), torch.cuda.stream(self.stream):
+            self.host[0].copy_(shm.input_t)
+            self.graph.replay()
+            shm.output_t.copy_(self.out, non_blocking=True)
+            self.stream.synchronize()  # Publish only once the BF16 download has completed.
+
+
+def _start_vision_peer(scheduler):
+    from ora_ora.serving.vision_peer import VisionPeerPaths, VisionPeerServer
+
+    paths = VisionPeerPaths.from_socket(os.environ["ORA_VISION_PEER_SOCKET"])
+    layout = json.loads(os.environ["ORA_VISION_PEER_LAYOUT"])
+    encode = _PeerEncoder(scheduler.tp_worker.model_runner.model.visual, **layout)
+    server = VisionPeerServer(paths, encode, spec=encode.spec, create_shm=True,
+                              exclusive_shm=True, unlink_shm_on_close=True)
+    try:
+        server.start_background()
+    except BaseException:
+        server.close()
+        raise
+    return server
+
+
+def _patch_vision_peer_scheduler(module: Any) -> None:
+    cls = module.Scheduler
+    if getattr(cls, "_ora_vision_peer", False):
+        return
+    original_loop = cls.run_event_loop
+
+    def run_event_loop(self, *args, **kwargs):
+        try:
+            peer = _start_vision_peer(self)
+        except Exception as exc:
+            logger.warning("VisionPeer unavailable, retaining local vision: %s", exc)
+            return original_loop(self, *args, **kwargs)
+        with peer, contextlib.ExitStack() as busy:
+            run_batch, on_idle = self.run_batch, self.on_idle
+            active = False
+
+            # Hold admission closed across prefill, all decode batches and queued results.
+            def run_busy(*a, **kw):
+                nonlocal active
+                if not active:
+                    busy.enter_context(peer.thinker_busy())
+                    active = True
+                return run_batch(*a, **kw)
+
+            def resume_if_idle(*a, **kw):
+                nonlocal active
+                if active and self.is_fully_idle():
+                    busy.close()
+                    active = False
+                return on_idle(*a, **kw)
+
+            self.run_batch, self.on_idle = run_busy, resume_if_idle
+            try:
+                return original_loop(self, *args, **kwargs)
+            finally:
+                self.run_batch, self.on_idle = run_batch, on_idle
+
+    cls.run_event_loop = run_event_loop
+    cls._ora_vision_peer = True
+
+
 def install_all_hooks() -> dict[str, bool]:
     """Entry point invoked by upstream `sitecustomize.py` overlay hook."""
     _install_gdn_sync_hooks()
     _install_opt_kernel_hooks()
+    if os.environ.get("ORA_VISION_PEER_SOCKET") and os.environ.get("ORA_VISION_PEER_LAYOUT"):
+        register_post_import_patch("sglang.srt.managers.scheduler", _patch_vision_peer_scheduler)
     return {
         "gdn_sync": True,
         "opt_kernels": _env_flag("ORA_OPT_KERNELS"),

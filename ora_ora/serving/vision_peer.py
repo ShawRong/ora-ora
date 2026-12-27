@@ -20,6 +20,7 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 import hashlib
+import math
 import mmap
 import os
 from pathlib import Path
@@ -68,6 +69,12 @@ _ALIGN = 4096
 
 DEFAULT_CAM_SHAPE = (450, 600, 3)
 DEFAULT_EMB_1CAM_SHAPE = (266, 4096)
+DEFAULT_VISION_PEER_DEADLINE_MS = 12.0
+
+
+def validate_peer_deadline(value: float) -> None:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("vision_peer_deadline_ms must be finite and positive")
 
 
 @dataclass(frozen=True)
@@ -116,6 +123,11 @@ class VisionPeerPaths:
     shm_path: Path
     req_sock_path: Path
     resp_sock_path: Path
+
+    @classmethod
+    def from_socket(cls, socket_path: str | Path) -> VisionPeerPaths:
+        request = Path(socket_path).expanduser().absolute()
+        return cls(Path(f"{request}.shm"), request, Path(f"{request}.reply"))
 
     @classmethod
     def for_pair(cls, pair_id: str, *, shm_dir: str | Path | None = None, sock_dir: str | Path | None = None) -> VisionPeerPaths:
@@ -208,6 +220,20 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
+def _bind_datagram(path: Path) -> socket.socket:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_socket():
+        _unlink_quiet(path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.setblocking(False)
+        sock.bind(str(path))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 class VisionPeerShm:
     """Zero-copy POSIX shared-memory region with optional CUDA portable host pinning."""
 
@@ -217,6 +243,7 @@ class VisionPeerShm:
         *,
         spec: VisionPeerSpec | None = None,
         create: bool,
+        exclusive: bool = False,
         generation: int = 1,
         register_cuda_host: bool = True,
         unlink_on_close: bool = False,
@@ -236,12 +263,20 @@ class VisionPeerShm:
         total_bytes = self.spec.total_shm_bytes
         if self.create:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            os.ftruncate(self._fd, total_bytes)
+            flags = os.O_CREAT | os.O_RDWR | (os.O_EXCL if exclusive else os.O_TRUNC)
+            self._fd = os.open(str(self.path), flags, 0o600)
         else:
             self._fd = os.open(str(self.path), os.O_RDWR)
 
-        self._mm = mmap.mmap(self._fd, total_bytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        try:
+            if self.create:
+                os.ftruncate(self._fd, total_bytes)
+            self._mm = mmap.mmap(self._fd, total_bytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        except BaseException:
+            os.close(self._fd)
+            if self.create and exclusive:
+                _unlink_quiet(self.path)
+            raise
         self._c_buf = (ctypes.c_ubyte * total_bytes).from_buffer(self._mm)
         self._base_ptr = ctypes.addressof(self._c_buf)
 
@@ -403,6 +438,7 @@ class VisionPeerServer:
         *,
         spec: VisionPeerSpec | None = None,
         create_shm: bool = False,
+        exclusive_shm: bool = False,
         generation: int = 1,
         register_cuda_host: bool = True,
         unlink_shm_on_close: bool = False,
@@ -413,6 +449,7 @@ class VisionPeerServer:
             paths.shm_path,
             spec=spec,
             create=create_shm,
+            exclusive=exclusive_shm,
             generation=generation,
             register_cuda_host=register_cuda_host,
             unlink_on_close=unlink_shm_on_close,
@@ -429,18 +466,16 @@ class VisionPeerServer:
         self.handled_offloads = 0
         self.rejected_busy = 0
         self.errors = 0
-        self._setup_sockets()
+        try:
+            self._setup_sockets()
+        except BaseException:
+            self.close()
+            raise
 
     def _setup_sockets(self) -> None:
-        self.paths.req_sock_path.parent.mkdir(parents=True, exist_ok=True)
-        _unlink_quiet(self.paths.req_sock_path)
-        req_s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        req_s.bind(str(self.paths.req_sock_path))
-        req_s.setblocking(False)
-        self._req_sock = req_s
-        reply_s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        reply_s.setblocking(False)
-        self._reply_sock = reply_s
+        self._req_sock = _bind_datagram(self.paths.req_sock_path)
+        self._reply_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self._reply_sock.setblocking(False)
 
     @contextmanager
     def thinker_busy(self):
@@ -543,6 +578,7 @@ class VisionPeerServer:
 
     def stop(self, timeout_s: float = 5.0) -> None:
         if not self._closed:
+            self.shm.set_server_ready(False)
             self.shm.request_shutdown()
             try:
                 os.write(self._stop_w, b"x")
@@ -562,9 +598,10 @@ class VisionPeerServer:
                     s.close()
                 except OSError:
                     pass
+        if self._req_sock is not None:
+            _unlink_quiet(self.paths.req_sock_path)
         self._req_sock = None
         self._reply_sock = None
-        _unlink_quiet(self.paths.req_sock_path)
         for fd in (self._stop_r, self._stop_w):
             try:
                 os.close(fd)
@@ -602,22 +639,21 @@ class VisionPeerClient:
             unlink_on_close=unlink_shm_on_close,
         )
         self.stats = VisionPeerStats()
-        self._seq = 0
+        # A recaptured actor can reconnect to the same live single-slot server.
+        self._seq = self.shm.read_u64(_OFF_REQ_SEQ)
         self._closed = False
         self._resp_sock: socket.socket | None = None
         self._send_sock: socket.socket | None = None
-        self._setup_sockets()
+        try:
+            self._setup_sockets()
+        except BaseException:
+            self.close()
+            raise
 
     def _setup_sockets(self) -> None:
-        self.paths.resp_sock_path.parent.mkdir(parents=True, exist_ok=True)
-        _unlink_quiet(self.paths.resp_sock_path)
-        resp_s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        resp_s.bind(str(self.paths.resp_sock_path))
-        resp_s.setblocking(False)
-        self._resp_sock = resp_s
-        send_s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        send_s.setblocking(False)
-        self._send_sock = send_s
+        self._resp_sock = _bind_datagram(self.paths.resp_sock_path)
+        self._send_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self._send_sock.setblocking(False)
 
     def wait_server_ready(self, timeout_s: float = 30.0) -> bool:
         deadline = time.perf_counter() + float(timeout_s)
@@ -678,10 +714,15 @@ class VisionPeerClient:
         backend: int = BACKEND_W16A16_V4,
         timeout_ms: float = 25.0,
         bypass_busy_check: bool = False,
+        deadline_ms: float | None = None,
     ) -> VisionPeerResult:
         """Run same-frame 2+1 camera-parallel encode with automatic busy/error fallback."""
         t0 = time.perf_counter()
-        if (not bypass_busy_check) and (self.shm.is_thinker_busy() or not self.shm.is_server_ready()):
+        if deadline_ms is not None:
+            validate_peer_deadline(deadline_ms)
+        # A timed-out reader still owns this slot, even across an Actor recapture.
+        pending = deadline_ms is not None and self.shm.read_u64(_OFF_RESP_SEQ) != self._seq
+        if pending or (not bypass_busy_check and (self.shm.is_thinker_busy() or not self.shm.is_server_ready())):
             self.stats.fallback_busy += 1
             out3 = local_3cam_fn()
             return VisionPeerResult(out3, (time.perf_counter() - t0) * 1000.0, "local_fallback_busy", 0, self._seq)
@@ -707,6 +748,10 @@ class VisionPeerClient:
         try:
             self._send_sock.sendto(_DOORBELL_STRUCT.pack(seq, fhash), str(self.paths.req_sock_path))
         except OSError:
+            if deadline_ms is not None:
+                # No reader was woken. Leave the slot available for the next attempt.
+                self._seq -= 1
+                self.shm.write_u64(_OFF_REQ_SEQ, self._seq)
             self.stats.fallback_busy += 1
             out3 = local_3cam_fn()
             return VisionPeerResult(out3, (time.perf_counter() - t0) * 1000.0, "local_fallback_busy", 0, seq)
@@ -714,7 +759,9 @@ class VisionPeerClient:
         # Immediately overlap Actor's 2-camera ViT with Thinker's 1-camera ViT!
         handle_2cam = local_2cam_launch_fn(cam01_input)
 
-        # Wait on blocking AF_UNIX reply (usually already finished during Actor 2-cam!).
+        # The optional end-to-end budget includes staging, notification and local launch.
+        if deadline_ms is not None:
+            timeout_ms = max(0.0, deadline_ms - (time.perf_counter() - t0) * 1000.0)
         if not self._wait_reply(seq, timeout_ms):
             if sync_2cam_on_fallback_fn is not None:
                 sync_2cam_on_fallback_fn()
@@ -752,9 +799,10 @@ class VisionPeerClient:
                     s.close()
                 except OSError:
                     pass
+        if self._resp_sock is not None:
+            _unlink_quiet(self.paths.resp_sock_path)
         self._resp_sock = None
         self._send_sock = None
-        _unlink_quiet(self.paths.resp_sock_path)
         self.shm.close()
 
     def __enter__(self) -> VisionPeerClient:

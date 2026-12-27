@@ -14,6 +14,7 @@ from ora_ora.connectors import VALID_TRANSPORTS
 from ora_ora.coordinator.multi_actor_hub import RobotPolicy
 from ora_ora.serving.mtp_action_drafter import TEMPORAL_REPEAT_SENTINEL, is_temporal_repeat
 from ora_ora.serving.single_gpu_dual_role import DualRoleConfig
+from ora_ora.serving.vision_peer import DEFAULT_VISION_PEER_DEADLINE_MS, validate_peer_deadline
 from ora_ora.coordinator.bounded_wait import (
     VALID_BRIDGES,
     VALID_PRECISIONS,
@@ -87,6 +88,9 @@ _ALLOWED_ACTOR_KEYS = {
     "fsq_decode_gpu",
     "fast_host_pipe",
     "mixed_prefill_w8a8",
+    "vision_peer_socket",
+    "vision_peer_deadline_ms",
+    "target_rooted_verify",
     "mtp_drafter",
 }
 _ALLOWED_THINKER_KEYS = {
@@ -263,6 +267,9 @@ class ActorRoleConfig:
     vit_fp8: bool = False
     fused_norm_nvfp4: bool = True
     fp8_dual_pass: bool = True
+    vision_peer_socket: str | None = None
+    vision_peer_deadline_ms: float = DEFAULT_VISION_PEER_DEADLINE_MS
+    target_rooted_verify: bool = False
 
     @property
     def temporal_repeat(self) -> bool:
@@ -424,6 +431,9 @@ class DeploymentConfig:
             self._validate_fleet()
         if self.actor.runner_mode not in ACTOR_RUNNERS:
             raise ValueError(f"Invalid actor.runner_mode={self.actor.runner_mode!r}")
+        validate_peer_deadline(self.actor.vision_peer_deadline_ms)
+        if not isinstance(self.actor.target_rooted_verify, bool):
+            raise ValueError("actor.target_rooted_verify must be a boolean")
         if self.actor.precision not in VALID_PRECISIONS:
             raise ValueError(f"Invalid actor.precision={self.actor.precision!r}")
         if self.thinker.precision not in VALID_PRECISIONS:
@@ -666,6 +676,16 @@ class DeploymentConfig:
             actor_cmd += ["--max-context-tokens", str(self.actor.max_context_tokens)]
         if direct:
             actor_env["OMNI_GDN_PREFILL_GRAPH"] = "1"
+            peer = os.environ.get("ORA_VISION_PEER_SOCKET", self.actor.vision_peer_socket)
+            if peer:
+                deadline = float(os.environ.get("ORA_VISION_PEER_DEADLINE_MS", self.actor.vision_peer_deadline_ms))
+                validate_peer_deadline(deadline)
+                actor_env["ORA_VISION_PEER_SOCKET"] = str(peer)
+                actor_env["ORA_VISION_PEER_DEADLINE_MS"] = str(deadline)
+            if os.environ.get("ORA_TARGET_ROOTED_VERIFY", "1" if self.actor.target_rooted_verify else "0") == "1":
+                actor_env["ORA_TARGET_ROOTED_VERIFY"] = "1"
+            if os.environ.get("ORA_HOST_TIMING_BREAKDOWN") == "1":
+                actor_env["ORA_HOST_TIMING_BREAKDOWN"] = "1"
             if cross_gpu_gdn:
                 actor_env["ORA_GDN_PAIR_ID"] = os.environ.get("ORA_GDN_PAIR_ID") or "default"
             else:
@@ -746,6 +766,9 @@ class DeploymentConfig:
                 thinker_env["ORA_GDN_EXPORT_MODE"] = self.gdn_bridge.export_mode
                 thinker_env["ORA_GDN_RING_SLOTS"] = str(self.gdn_bridge.ring_slots)
                 thinker_env["ORA_GDN_VERIFY_CHECKSUM"] = "1" if self.gdn_bridge.verify_checksum else "0"
+            if "ORA_VISION_PEER_SOCKET" in actor_env:
+                thinker_env["ORA_VISION_PEER_SOCKET"] = actor_env["ORA_VISION_PEER_SOCKET"]
+                thinker_env["ORA_VISION_PEER_SERVER"] = "1"
             if self.thinker.precision == "nvfp4":
                 thinker_env["PLAYGROUND_PRECISION"] = "mixed"
                 thinker_env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = self.thinker.external_model_package
@@ -890,6 +913,9 @@ def load_deployment_config(
         fsq_decode_gpu=bool(act_d.get("fsq_decode_gpu", False)),
         fast_host_pipe=bool(act_d.get("fast_host_pipe", True)),
         mixed_prefill_w8a8=bool(act_d.get("mixed_prefill_w8a8", False)),
+        vision_peer_socket=act_d.get("vision_peer_socket") or None,
+        vision_peer_deadline_ms=float(act_d.get("vision_peer_deadline_ms", DEFAULT_VISION_PEER_DEADLINE_MS)),
+        target_rooted_verify=act_d.get("target_rooted_verify", False),
         mtp_drafter=MtpDrafterConfig(
             enabled=bool(mtp_d.get("enabled", act_d.get("action_only", True))),
             checkpoint=str(mtp_d.get("checkpoint", TEMPORAL_REPEAT_SENTINEL) or ""),

@@ -21,6 +21,11 @@ import tempfile
 import time
 from typing import Any, Callable, Sequence
 
+from ora_ora.serving.vision_peer import (
+    BACKEND_STOCK_BF16, BACKEND_W16A16_V4, DEFAULT_VISION_PEER_DEADLINE_MS,
+    VisionPeerClient, VisionPeerPaths, VisionPeerSpec, validate_peer_deadline,
+)
+
 _LIVE_ROWS = 917
 _PREFILL_BUCKET = 928
 
@@ -48,8 +53,14 @@ class DirectActorConfig:
     base_action_temperature: float = 0.0
     # Approximate action prefill only. Never enable for bit-exact replay.
     fp8_fp16acc_prefill: bool = False
+    vision_peer_socket: str | Path | None = None
+    vision_peer_deadline_ms: float = DEFAULT_VISION_PEER_DEADLINE_MS
+    target_rooted_verify: bool = False
 
     def __post_init__(self) -> None:
+        validate_peer_deadline(self.vision_peer_deadline_ms)
+        if not isinstance(self.target_rooted_verify, bool):
+            raise ValueError("target_rooted_verify must be a boolean")
         if self.profile not in ("ordinary", "oh-my-gah"):
             raise ValueError("Unknown DirectActor profile")
         if self.max_context_tokens < 8:
@@ -75,7 +86,7 @@ class DirectActorConfig:
     # Export before Python startup if the Ora overlay is loaded by sitecustomize.
     def environment(self) -> dict[str, str]:
         w8a8 = "1" if self.w8a8 else "0"
-        return {
+        env = {
             "ORA_PROFILE": self.profile,
             "PLAYGROUND_PRECISION": "mixed",
             "SGLANG_DISABLE_SILU_FP4_QUANT_FUSION": "1",
@@ -95,6 +106,12 @@ class DirectActorConfig:
             "ORA_ACTION_HEAD_ALL_STEPS": "1",
             "ORA_FAST_HOST_PIPE": os.environ.get("ORA_FAST_HOST_PIPE", "1"),
         }
+        if self.vision_peer_socket:
+            env["ORA_VISION_PEER_SOCKET"] = str(self.vision_peer_socket)
+            env["ORA_VISION_PEER_DEADLINE_MS"] = str(self.vision_peer_deadline_ms)
+        if self.target_rooted_verify:
+            env["ORA_TARGET_ROOTED_VERIFY"] = "1"
+        return env
 
 
 @dataclass
@@ -132,10 +149,11 @@ class LazySuffixCache:
 class TemporalRepeatVerifier:
     # A draft is valid only within one episode and between consecutive action turns.
     def __init__(self) -> None:
-        self.previous = None
+        self.reset()
 
     def reset(self) -> None:
         self.previous = None
+        self.last_root: int | None = None
 
     def remember(self, tokens) -> None:
         if self.previous is None:
@@ -143,12 +161,14 @@ class TemporalRepeatVerifier:
         else:
             self.previous.copy_(tokens)
 
-    def verify(self, tokens, block_factory) -> int:
-        if self.previous is None or not tokens[:1].equal(self.previous[:1]):
+    def verify(self, tokens, block_factory, *, target_rooted: bool = False) -> int:
+        if self.previous is None or (not target_rooted and not tokens[:1].equal(self.previous[:1])):
             return 0
         block = block_factory()
         width = len(block.ids) if len(block.ids) else len(tokens)
         block.ids.copy_(self.previous[:width] if width < len(tokens) else self.previous)
+        if target_rooted:
+            block.ids[:1].copy_(tokens[:1])
         block.graph.replay()
         count = int(block.accepted.item())
         if not 1 <= count <= width:
@@ -159,6 +179,13 @@ class TemporalRepeatVerifier:
             for dst, checkpoints in zip(block.live, block.saves, strict=True):
                 dst.copy_(checkpoints[count - 1])
         return count
+
+
+# The device gate and the verifier must see the same root. Keep the cold/guard sentinel.
+def _root_verify_draft(tokens, draft, ids):
+    root = draft[:1]
+    root.copy_(tokens[:1].where(root >= 0, root))
+    ids[:1].copy_(root)
 
 
 def _inference(fn):
@@ -902,6 +929,8 @@ class _ActionBlock:
     def _capture(self):
         torch = self.runner._torch
         live = [*self.live, self.runner.tokens]
+        if self.verify and self.runner._anti_stall_enabled:
+            live.append(self.runner._guard_fired)
         saved = [t.clone() for t in live]
         model = self.runner.model_runner.model.model
         methods = [(m, m.quant_method) for m in model.modules()
@@ -1212,6 +1241,24 @@ def _resize(x, height, width):
     return x
 
 
+class _CameraPixels:
+    # Use the encoder's verified resize, patch geometry and normalization on either role.
+    def __init__(self, grid, patch, temporal, merge, stats, device="cuda"):
+        import torch
+
+        _, self.height, self.width = map(int, grid[0])
+        self.patch, self.temporal, self.merge = patch, temporal, merge
+        self.mean, self.std = [torch.tensor(v, device=device, dtype=torch.bfloat16)[:, None] for v in stats]
+
+    def __call__(self, host):
+        h, w, p, t, m = self.height, self.width, self.patch, self.temporal, self.merge
+        x = _resize(host.to(self.mean.device, non_blocking=True), h * p, w * p)
+        x = x.permute(0, 3, 1, 2).unsqueeze(1).expand(-1, t, -1, -1, -1)
+        x = x.reshape(len(host), t, 3, h // m, m, p, w // m, m, p).permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
+        x = x.reshape(-1, 3, t * p * p).bfloat16() / 255.0
+        return ((x - self.mean) / self.std).view(-1, 3 * t * p * p)
+
+
 class _Camera:
     def __init__(self, encoder, obs, prepared, layout):
         import torch
@@ -1225,10 +1272,7 @@ class _Camera:
         start = layout.prefix_input_ids.numel()
         end = len(self.tokens) - layout.suffix_input_ids.numel()
         self.state = self.tokens[start:end].numpy()
-        self.mean, self.std = [torch.tensor(v, device="cuda", dtype=torch.bfloat16)[:, None]
-                               for v in encoder._adapter._image_stats]
-        grid, self.patch, self.temporal, self.merge = encoder._cuda_image_shapes[self.shape]
-        _, self.height, self.width = map(int, grid[0])
+        self.transform = _CameraPixels(*encoder._cuda_image_shapes[self.shape], encoder._adapter._image_stats)
 
     def fill(self, obs):
         if len(self.shape) != 3 or self.shape[2] != 3:
@@ -1249,13 +1293,8 @@ class _Camera:
             self.images[i] = image
         return True
 
-    def pixels(self):
-        h, w, p, t, m = self.height, self.width, self.patch, self.temporal, self.merge
-        x = _resize(self.host.cuda(non_blocking=True), h * p, w * p)
-        x = x.permute(0, 3, 1, 2).unsqueeze(1).expand(-1, t, -1, -1, -1)
-        x = x.reshape(3, t, 3, h // m, m, p, w // m, m, p).permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
-        x = x.reshape(-1, 3, t * p * p).bfloat16() / 255.0
-        return ((x - self.mean) / self.std).view(-1, 3 * t * p * p)
+    def pixels(self, count=3):
+        return self.transform(self.host[:count])
 
 
 def _vision_forward(model, grid, *, use_w16a16: bool = True, counters: dict[str, Any] | None = None,
@@ -1283,7 +1322,7 @@ def _vision_forward(model, grid, *, use_w16a16: bool = True, counters: dict[str,
                     counters["vit_w16a16_hits"] = counters.get("vit_w16a16_hits", 0) + 1
                 return engine.forward(pixels)
 
-            return forward_w16a16
+            return forward_w16a16, BACKEND_W16A16_V4
         except Exception:
             if counters is not None:
                 counters["vit_w16a16_active"] = False
@@ -1301,13 +1340,13 @@ def _vision_forward(model, grid, *, use_w16a16: bool = True, counters: dict[str,
         x += pos
         return model._one_model_forward_tail(x.unsqueeze(1), cu, cos, sin, meta)
 
-    return forward
+    return forward, BACKEND_STOCK_BF16
 
 
-def _record(fn):
+def _record(fn, *, keep_graph=True):
     import torch
 
-    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    graph = torch.cuda.CUDAGraph(keep_graph=keep_graph)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     try:
@@ -1320,7 +1359,80 @@ def _record(fn):
     return graph
 
 
+class _SplitVision:
+    # Both graphs and the peer upload write in stream order before the action graph.
+    def __init__(self, runner, camera, grid, num_tokens, make_vision):
+        self.paths = VisionPeerPaths.from_socket(runner.config.vision_peer_socket)
+        self.deadline_ms = runner.config.vision_peer_deadline_ms
+        self.client = None
+        self.vision3, self.backend = make_vision(grid)
+        self.embeddings = runner._torch.empty((num_tokens, 4096), device=runner.device, dtype=runner._torch.bfloat16)
+        self.local_graph = _record(lambda: self.embeddings.copy_(self.vision3(camera.pixels())), keep_graph=False)
+        self.fast_graph = None
+        if len(grid) != 3 or not grid[0] == grid[1] == grid[2] or not num_tokens or num_tokens % 3:
+            return
+        rows = num_tokens // 3
+        self.spec = VisionPeerSpec(cam_shape=tuple(camera.shape), emb_shape=(rows, 4096))
+        self.cam01, self.cam2 = camera.images[:2], camera.images[2]
+        self.prefix, self.tail = self.embeddings[:2 * rows], self.embeddings[2 * rows:]
+        try:
+            self.vision2, backend2 = make_vision(grid[:2])
+            if backend2 == self.backend:
+                self.fast_graph = _record(lambda: self.prefix.copy_(self.vision2(camera.pixels(2))), keep_graph=False)
+        except (ValueError, RuntimeError, ImportError):
+            # An unsupported two-camera shape must leave the local graph usable.
+            self.vision2 = None
+
+    def _local(self):
+        self.local_graph.replay()
+        return self.embeddings
+
+    def _launch(self, _cam01):
+        self.fast_graph.replay()
+        return self.prefix
+
+    def _join(self, _prefix, shm):
+        self.tail.copy_(shm.output_t, non_blocking=True)
+        return self.embeddings
+
+    def _dispatch(self):
+        if self.fast_graph is None:
+            return None
+        try:
+            if self.client is None:
+                self.client = VisionPeerClient(self.paths, spec=self.spec)
+            if self.client.shm.is_shutdown_requested():
+                self.close()
+                return None
+            return self.client.encode_3cam(
+                self.cam01, self.cam2, local_2cam_launch_fn=self._launch,
+                local_3cam_fn=self._local, join_fn=self._join,
+                backend=self.backend, deadline_ms=self.deadline_ms,
+            ).path
+        except (OSError, ValueError, RuntimeError):
+            self.close()
+            return None
+
+    def run(self, runner):
+        path = self._dispatch()
+        if path == "offload_2plus1":
+            runner._bump_diag("vision_peer_offloads")
+            return
+        if path is None:
+            self._local()
+        elif path in ("local_fallback_busy", "local_fallback_rejected_busy"):
+            runner._bump_diag("vision_peer_busy_skips")
+        runner._bump_diag("vision_peer_fallbacks")
+
+    def close(self):
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+
+
 class _FixedAction:
+    split_vision = None
+
     # SGLang owns the static batch. Keep every tensor referenced by raw child graphs alive.
     def __init__(self, runner, camera, prepared, positions, position, batch):
         torch = runner._torch
@@ -1359,14 +1471,19 @@ class _FixedAction:
         model = runner.model_runner.model
         prefill = runner.model_runner.prefill_cuda_graph_runner
         batch = self.batch
-        self.vision = _vision_forward(
-            model.visual, self.prepared.image_grid_thw.tolist(),
+        grid = self.prepared.image_grid_thw.tolist()
+        make_vision = partial(
+            _vision_forward, model.visual,
             use_w16a16=runner.config.vit_w16a16, counters=runner._diag,
             engine_cache=getattr(runner, "_vit_w16a16_cache", None),
         )
         self.ids = self.camera.tokens.to(runner.device)
         mask = self.camera.tokens == runner.policy.image_token_id
         self.index = mask.nonzero().flatten().to(runner.device)
+        if runner.config.vision_peer_socket:
+            self.split_vision = _SplitVision(runner, self.camera, grid, len(self.index), make_vision)
+        else:
+            self.vision, _ = make_vision(grid)
         decoder = runner.fsq_decoder
         self.offsets = torch.tensor(decoder._slot_offsets, device=runner.device) + decoder._base_len
 
@@ -1374,7 +1491,8 @@ class _FixedAction:
             self.indptr.copy_(self.saved_ptr)
             block.ids.copy_(self.draft[:self.verify_width])
             self.ids.copy_(self.camera.tokens, non_blocking=True)
-            images = self.vision(self.camera.pixels())
+            images = (self.split_vision.embeddings if self.split_vision is not None
+                      else self.vision(self.camera.pixels()))
             embeddings = model.model.embed_tokens(self.ids)
             embeddings.index_copy_(0, self.index, images)
             batch.input_embeds[:_LIVE_ROWS].copy_(embeddings)
@@ -1385,10 +1503,10 @@ class _FixedAction:
                     hidden = model.model(batch.input_ids, batch.mrope_positions, batch, input_embeds=batch.input_embeds)
             finally:
                 runner._in_fixed_prefill = False
-            if getattr(runner, "_anti_stall_enabled", False):
-                runner._guard_fired.zero_()
             logits = model.logits_processor._compute_lm_head(hidden[_LIVE_ROWS-1:_LIVE_ROWS], model.lm_head)[0]
             tokens[:1].copy_(_pick_slot(logits, runner.allowed[0], 0, runner))
+            if runner._rooted_verify:
+                _root_verify_draft(tokens, self.draft, block.ids)
             scores = logits.index_select(0, runner.allowed[0]).float()
             think = logits[runner.policy.protocol.think_token_id].float().reshape(1)
             route = torch.cat((think, scores))
@@ -1487,16 +1605,24 @@ class _FixedAction:
                             tokens.data_ptr(), self.draft.data_ptr()))
 
     def run(self, runner, start):
+        timing = runner._host_timing
         runner._prepare_anti_stall()
         if runner.verifier.previous is None:
             self.draft.fill_(-1)
         elif runner.verifier.previous is not self.draft:
             self.draft.copy_(runner.verifier.previous)
-        if getattr(runner, "_anti_stall_enabled", False) and runner.config.prevent_repeats and runner._prev_action is not None:
-            if runner._repeat_slot < self.verify_width:
-                self.draft[0] = -1
+        if runner._guard_blocks_verify():
+            self.draft[0] = -1
+        if timing:
+            prepared = time.perf_counter()
+        if self.split_vision is not None:
+            self.split_vision.run(runner)
         _check_cuda(self.lib.run(self.handle, self.stream.cuda_stream))
+        if timing:
+            submitted = time.perf_counter()
         self.stream.synchronize()
+        if timing:
+            synced = time.perf_counter()
         runner.verifier.previous = self.draft
         count = int(self.count.item())
         verify_w = getattr(self, "verify_width", 5)
@@ -1517,13 +1643,24 @@ class _FixedAction:
                 "server.action_entropy_h0": float(entropy),
             }
         tokens = self.host.tolist()
+        runner._record_verify(count, tokens, verify_w)
         if getattr(runner, "_anti_stall_enabled", False):
             runner._update_anti_stall(tokens, bool(self.guard_fired_host.item()))
         actions = runner.fsq_decoder._host_out.numpy().copy()
-        return DirectStepResult(tokens, actions, (time.perf_counter() - start) * 1000,
-                                True, consumed - count, count)
+        end = time.perf_counter()
+        if timing:
+            runner._diag.update(
+                camera_fill_us=runner._camera_fill_s * 1e6,
+                prep_us=(prepared - start - runner._camera_fill_s) * 1e6,
+                graph_submit_us=(submitted - prepared) * 1e6,
+                sync_us=(synced - submitted) * 1e6,
+                post_us=(end - synced) * 1e6,
+            )
+        return DirectStepResult(tokens, actions, (end - start) * 1000, True, consumed - count, count)
 
     def close(self):
+        if self.split_vision is not None:
+            self.split_vision.close()
         if self.handle:
             _check_cuda(self.lib.drop(self.handle))
             self.handle = ct.c_void_p()
@@ -1532,10 +1669,15 @@ class _FixedAction:
 class DirectActorRunner:
     _fixed = None
     _can_capture = False
+    _rooted_verify = False
+    _host_timing = False
+    _camera_fill_s = 0.0
 
     # Own one worker, a permanent request slot and one CUDA stream per Actor process.
     def __init__(self, config: DirectActorConfig):
         self.config = config
+        self._rooted_verify = config.target_rooted_verify and config.verify_width == 4
+        self._host_timing = os.environ.get("ORA_HOST_TIMING_BREAKDOWN") == "1"
         self.suffix = LazySuffixCache()
         self.verifier = TemporalRepeatVerifier()
         self._blocks: dict[int, _ActionBlock] = {}
@@ -1566,6 +1708,11 @@ class DirectActorRunner:
             "vit_w16a16_active": False,
             "vit_w16a16_hits": 0,
             "verify_width": self.config.verify_width,
+            "verify_accept_hist": [0] * (self.config.verify_width + 1),
+            "rooted_verify_hits": 0,
+            "vision_peer_offloads": 0,
+            "vision_peer_fallbacks": 0,
+            "vision_peer_busy_skips": 0,
             "post_response_suffix_flushes": 0,
             "anti_stall_guard_fires": 0,
         }
@@ -1746,19 +1893,36 @@ class DirectActorRunner:
         self.allowed = [torch.tensor(slot, dtype=torch.long, device=self.device)
                         for slot in protocol.action_schedule]
         self.tokens = torch.zeros(len(self.allowed), dtype=torch.long, device=self.device)
+        self._init_anti_stall()
+
+    def _init_anti_stall(self) -> None:
+        torch = self._torch
         self._anti_stall_enabled = bool(
             self.config.prevent_repeats
             or self.config.adaptive_action_temperature
             or self.config.base_action_temperature > 0.0
         )
-        self._guard_slot = torch.tensor([-1], dtype=torch.long, device=self.device)
-        self._guard_prev = torch.full((len(self.allowed),), -1, dtype=torch.long, device=self.device)
-        self._guard_fired = torch.zeros(1, dtype=torch.long, device=self.device)
-        self._guard_temp = torch.zeros(1, dtype=torch.float32, device=self.device)
-        self._guard_gumbel = [torch.zeros(len(a), dtype=torch.float32, device=self.device) for a in self.allowed]
         self._repeat_slot = len(self.allowed) - 1
         self._prev_action: list[int] | None = None
         self._next_temp = float(self.config.base_action_temperature)
+        if not self._anti_stall_enabled:
+            return
+
+        # One pinned transfer: slot, previous IDs, zeroed fired flag, FP32 temperature.
+        host = self._guard_host = torch.zeros(
+            len(self.allowed) + 3, dtype=torch.long, device="cpu", pin_memory=self.device.type == "cuda"
+        )
+        self._guard_inputs = host[:-2].numpy()
+        self._guard_inputs.fill(-1)
+        self._guard_host_temp = host[-1:].view(torch.float32).numpy()
+        self._guard_host_temp[0] = self._next_temp
+        meta = self._guard_meta = host.to(self.device, copy=True)
+        self._guard_slot, self._guard_prev = meta[:1], meta[1:-2]
+        self._guard_fired = meta[-2:-1]
+        self._guard_temp = meta[-1:].view(torch.float32)[:1]
+        sizes = [len(a) for a in self.allowed[1:]]
+        self._guard_noise = torch.zeros(sum(sizes), dtype=torch.float32, device=self.device)
+        self._guard_gumbel = (None, *self._guard_noise.split(sizes))
 
     def _open_ring(self) -> None:
         from ora_ora.serving.gdn_transport_ring import (
@@ -1787,6 +1951,7 @@ class DirectActorRunner:
             self._repeat_slot = len(self.allowed) - 1
             self._prev_action = None
             self._next_temp = float(self.config.base_action_temperature)
+            self._guard_inputs.fill(-1)
             self._guard_slot.fill_(-1)
             self._guard_prev.fill_(-1)
             self._guard_fired.zero_()
@@ -1946,6 +2111,14 @@ class DirectActorRunner:
             for t, old in zip(live, saved, strict=True):
                 t.copy_(old)
 
+    def _fill_camera(self, camera, obs):
+        if not self._host_timing:
+            return camera.fill(obs)
+        start = time.perf_counter()
+        filled = camera.fill(obs)
+        self._camera_fill_s = time.perf_counter() - start
+        return filled
+
     def _try_capture(self, obs, prepared, positions, position):
         if (prepared.input_ids.numel() != _LIVE_ROWS or len(obs.images) != 3
                 or prepared.image_grid_thw is None or prepared.pixel_values is None):
@@ -1958,7 +2131,7 @@ class DirectActorRunner:
             self._diag["last_capture_skip"] = f"layout:found={layout is not None},img0={obs.images[0].shape}"
             return
         camera = _Camera(encoder, obs, prepared, layout)
-        if (not camera.fill(obs) or not camera.tokens.equal(prepared.input_ids)
+        if (not self._fill_camera(camera, obs) or not camera.tokens.equal(prepared.input_ids)
                 or not camera.pixels().equal(prepared.pixel_values)):
             self._diag["last_capture_skip"] = "camera_mismatch"
             return
@@ -1996,17 +2169,17 @@ class DirectActorRunner:
         if not getattr(self, "_anti_stall_enabled", False):
             return
         if self.config.prevent_repeats and self._prev_action is not None:
-            self._guard_slot.fill_(self._repeat_slot)
-            self._guard_prev.copy_(self._torch.tensor(self._prev_action, dtype=self._torch.long, device=self.device))
+            self._guard_inputs[0] = self._repeat_slot
+            self._guard_inputs[1:] = self._prev_action
         else:
-            self._guard_slot.fill_(-1)
-        self._guard_fired.zero_()
-        temp = float(self._next_temp) if self._next_temp > 0.0 else 0.0
-        self._guard_temp.fill_(temp)
-        if temp > 0.0:
-            for slot_idx in range(1, len(self._guard_gumbel)):
-                g = self._guard_gumbel[slot_idx]
-                g.exponential_().clamp_min_(1e-9).log_().neg_()
+            self._guard_inputs[0] = -1
+        self._guard_host_temp[0] = self._next_temp
+        self._guard_meta.copy_(self._guard_host, non_blocking=True)
+        if self._next_temp > 0.0:
+            # Preserve the per-slot RNG calls and reuse the same draws after rollback.
+            for g in self._guard_gumbel[1:]:
+                g.exponential_()
+            self._guard_noise.clamp_min_(1e-9).log_().neg_()
 
     def _update_anti_stall(self, tokens: list[int], fired: bool) -> None:
         if not getattr(self, "_anti_stall_enabled", False):
@@ -2039,11 +2212,12 @@ class DirectActorRunner:
                     else:
                         self._block(base + 4, position + 4, 3)
             else:
-                if (getattr(self, "_anti_stall_enabled", False) and self.config.prevent_repeats
-                        and self._prev_action is not None and self._repeat_slot < verify_w):
+                if self._guard_blocks_verify():
                     verified = 0
                 else:
-                    verified = self.verifier.verify(tokens, lambda: self._block(base, position, verify_w))
+                    verified = self.verifier.verify(
+                        tokens, lambda: self._block(base, position, verify_w), target_rooted=self._rooted_verify
+                    )
 
         # Slot four is already known after consuming slot three.
         defer_last = self.config.lazy_suffix and self.config.temporal_repeat and verified < slots
@@ -2068,6 +2242,20 @@ class DirectActorRunner:
             self._update_anti_stall(tokens.tolist(), bool(self._guard_fired.item()))
         return hits, verified
 
+    def _guard_blocks_verify(self) -> bool:
+        return (getattr(self, "_anti_stall_enabled", False) and self.config.prevent_repeats
+                and self._prev_action is not None and self._repeat_slot < self.config.verify_width)
+
+    def _record_verify(self, count: int, tokens: list[int], width: int) -> None:
+        if "verify_accept_hist" not in self._diag:
+            self._diag["verify_accept_hist"] = [0] * (width + 1)
+        self._diag["verify_accept_hist"][count] += 1
+        if self._rooted_verify:
+            # Count only changed roots that previously would have skipped verification.
+            if count and self.verifier.last_root is not None and tokens[0] != self.verifier.last_root:
+                self._bump_diag("rooted_verify_hits")
+            self.verifier.last_root = tokens[0]
+
     def _bump_diag(self, key: str, delta: int = 1) -> None:
         diag = getattr(self, "_diag", None)
         if diag is None:
@@ -2085,7 +2273,10 @@ class DirectActorRunner:
 
     def diagnostics(self) -> dict[str, Any]:
         """Return lightweight runtime counters proving persistent graph and kernel execution."""
-        return dict(getattr(self, "_diag", {}))
+        diag = dict(getattr(self, "_diag", {}))
+        if "verify_accept_hist" in diag:
+            diag["verify_accept_hist"] = diag["verify_accept_hist"].copy()
+        return diag
 
     def _can_use_fixed_graph(self, *, prompt: Any, route_stats: Any) -> bool:
         if not self._can_capture or prompt is not None or route_stats is not None:
@@ -2106,7 +2297,7 @@ class DirectActorRunner:
             if obs.proprioception_enabled:
                 fixed = self._fixed
                 if (fixed is not None and fixed.prefix == (self.resident_tokens, self.next_position)
-                        and fixed.stream == self._torch.cuda.current_stream() and fixed.camera.fill(obs)):
+                        and fixed.stream == self._torch.cuda.current_stream() and self._fill_camera(fixed.camera, obs)):
                     return fixed.run(self, start)
             else:
                 jpegs, obs = obs, None
@@ -2131,6 +2322,8 @@ class DirectActorRunner:
         hits, verified = self._decode_action(logits,
                                              self.resident_tokens + ids.numel(), position)
         token_ids = self.tokens.tolist()
+        if self.config.temporal_repeat:
+            self._record_verify(verified, token_ids, self.config.verify_width)
         prob, wanted, entropy = values.tolist()
         route_info = {"server.p_think": prob, "server.want_think": bool(wanted),
                       "server.action_entropy_h0": entropy}
