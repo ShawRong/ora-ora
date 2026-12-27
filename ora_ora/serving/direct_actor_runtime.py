@@ -43,6 +43,9 @@ class DirectActorConfig:
     verify_width: int = 4
     post_response_suffix: bool = True
     max_text_tokens: int = 2048
+    prevent_repeats: bool = False
+    adaptive_action_temperature: bool = False
+    base_action_temperature: float = 0.0
     # Approximate action prefill only. Never enable for bit-exact replay.
     fp8_fp16acc_prefill: bool = False
 
@@ -59,6 +62,8 @@ class DirectActorConfig:
             raise ValueError("verify_width must be 4 or 5")
         if self.max_text_tokens < 1:
             raise ValueError("max_text_tokens must be >= 1")
+        if not 0.0 <= self.base_action_temperature <= 2.0:
+            raise ValueError("base_action_temperature must be in [0.0, 2.0]")
         if self.fp8_fp16acc_prefill and (self.w8a8 or not (
                 self.persistent_action_graph and self.lazy_suffix and self.temporal_repeat)):
             raise ValueError("Dual-pass FP8 requires the W8A16 persistent action graph")
@@ -201,6 +206,30 @@ def _literal_plan(text: str) -> str:
 
 def _pick(logits, allowed):
     best = logits.index_select(0, allowed).argmax().reshape(1)
+    return allowed.index_select(0, best)
+
+
+def _pick_slot(logits, allowed, slot_idx: int, runner):
+    """Select an action token with optional in-graph anti-stall repeat guard and Gumbel-max sampling."""
+    if not getattr(runner, "_anti_stall_enabled", False):
+        return _pick(logits, allowed)
+    scores = logits.index_select(0, allowed)
+    torch = runner._torch
+    scores_f = scores.float()
+    if slot_idx > 0:
+        # argmax(scores + T * gumbel) == argmax(scores / T + gumbel) for T > 0, and exact greedy at T == 0.
+        scores_f = scores_f + runner._guard_gumbel[slot_idx] * runner._guard_temp
+    guard_slot = runner._guard_slot[0]
+    prev_tok = runner._guard_prev[slot_idx]
+    active = guard_slot == slot_idx
+    if slot_idx > 0:
+        active = active & (runner.tokens[:slot_idx] == runner._guard_prev[:slot_idx]).all()
+    top_idx = scores_f.argmax().reshape(1)
+    top_tok = allowed.index_select(0, top_idx)[0]
+    hit = active & (top_tok == prev_tok)
+    runner._guard_fired[0] = runner._guard_fired[0] | hit.long()
+    masked = torch.where(active & (allowed == prev_tok), torch.full_like(scores_f, -torch.inf), scores_f)
+    best = masked.argmax().reshape(1)
     return allowed.index_select(0, best)
 
 
@@ -697,7 +726,7 @@ class _ActionBlock:
                     tokens = self.runner.tokens
                     for i, allowed in enumerate(self.runner.allowed[1:]):
                         logits = model.logits_processor._compute_lm_head(hidden[i:i+1], model.lm_head)[0]
-                        tokens[i+1:i+2].copy_(_pick(logits, allowed))
+                        tokens[i+1:i+2].copy_(_pick_slot(logits, allowed, i + 1, self.runner))
                     # Slot zero matched before replay. Later matches count only until the first miss.
                     w = len(self.ids)
                     self.accepted = (tokens[1:w] == self.ids[1:w]).int().cumprod(0).sum() + 1
@@ -1062,6 +1091,7 @@ class _FixedAction:
         self.count = torch.empty((), dtype=torch.long, pin_memory=True)
         self.route_gpu = torch.zeros(3, dtype=torch.float32, device=runner.device)
         self.route_host = torch.zeros(3, dtype=torch.float32, device="cpu", pin_memory=True)
+        self.guard_fired_host = torch.zeros(1, dtype=torch.long, device="cpu", pin_memory=True)
         self.capture(runner)
 
     def capture(self, runner):
@@ -1098,8 +1128,10 @@ class _FixedAction:
                     hidden = model.model(batch.input_ids, batch.mrope_positions, batch, input_embeds=batch.input_embeds)
             finally:
                 runner._in_fixed_prefill = False
+            if getattr(runner, "_anti_stall_enabled", False):
+                runner._guard_fired.zero_()
             logits = model.logits_processor._compute_lm_head(hidden[_LIVE_ROWS-1:_LIVE_ROWS], model.lm_head)[0]
-            tokens[:1].copy_(_pick(logits, runner.allowed[0]))
+            tokens[:1].copy_(_pick_slot(logits, runner.allowed[0], 0, runner))
             scores = logits.index_select(0, runner.allowed[0]).float()
             think = logits[runner.policy.protocol.think_token_id].float().reshape(1)
             route = torch.cat((think, scores))
@@ -1116,7 +1148,7 @@ class _FixedAction:
             with forward_context(ForwardContext(attn_backend=block.backend), forward_batch=row):
                 hidden = model.model(input_ids=row.input_ids, positions=row.mrope_positions, forward_batch=row)
                 logits = model.logits_processor._compute_lm_head(hidden, model.lm_head)[0]
-                tokens[i+1:i+2].copy_(_pick(logits, runner.allowed[i+1]))
+                tokens[i+1:i+2].copy_(_pick_slot(logits, runner.allowed[i+1], i + 1, runner))
 
         def finish():
             self.draft.copy_(tokens)
@@ -1124,6 +1156,8 @@ class _FixedAction:
             self.host.copy_(tokens, non_blocking=True)
             self.count.copy_(block.accepted, non_blocking=True)
             self.route_host.copy_(self.route_gpu, non_blocking=True)
+            if getattr(runner, "_anti_stall_enabled", False):
+                self.guard_fired_host.copy_(runner._guard_fired, non_blocking=True)
             decoder._host_out.copy_(actions, non_blocking=True)
 
         with ExitStack() as scope:
@@ -1142,7 +1176,8 @@ class _FixedAction:
                     w8a8_prefill = _W8A8Prefill(runner.device, counters=runner._diag)
                 except Exception:
                     w8a8_prefill = None
-            elif not runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill:
+            elif (not runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill
+                  and os.environ.get("ORA_W8A16_PREFILL_SM120", "1").strip().lower() in ("1", "true", "yes", "on")):
                 try:
                     w8a16_prefill = _W8A16Prefill(runner.device, counters=runner._diag)
                 except Exception:
@@ -1190,10 +1225,14 @@ class _FixedAction:
                             tokens.data_ptr(), self.draft.data_ptr()))
 
     def run(self, runner, start):
+        runner._prepare_anti_stall()
         if runner.verifier.previous is None:
             self.draft.fill_(-1)
         elif runner.verifier.previous is not self.draft:
             self.draft.copy_(runner.verifier.previous)
+        if getattr(runner, "_anti_stall_enabled", False) and runner.config.prevent_repeats and runner._prev_action is not None:
+            if runner._repeat_slot < self.verify_width:
+                self.draft[0] = -1
         _check_cuda(self.lib.run(self.handle, self.stream.cuda_stream))
         self.stream.synchronize()
         runner.verifier.previous = self.draft
@@ -1216,6 +1255,8 @@ class _FixedAction:
                 "server.action_entropy_h0": float(entropy),
             }
         tokens = self.host.tolist()
+        if getattr(runner, "_anti_stall_enabled", False):
+            runner._update_anti_stall(tokens, bool(self.guard_fired_host.item()))
         actions = runner.fsq_decoder._host_out.numpy().copy()
         return DirectStepResult(tokens, actions, (time.perf_counter() - start) * 1000,
                                 True, consumed - count, count)
@@ -1258,6 +1299,7 @@ class DirectActorRunner:
             "vit_w16a16_hits": 0,
             "verify_width": self.config.verify_width,
             "post_response_suffix_flushes": 0,
+            "anti_stall_guard_fires": 0,
         }
         self._resources = ExitStack()
         try:
@@ -1433,6 +1475,19 @@ class DirectActorRunner:
         self.allowed = [torch.tensor(slot, dtype=torch.long, device=self.device)
                         for slot in protocol.action_schedule]
         self.tokens = torch.zeros(len(self.allowed), dtype=torch.long, device=self.device)
+        self._anti_stall_enabled = bool(
+            self.config.prevent_repeats
+            or self.config.adaptive_action_temperature
+            or self.config.base_action_temperature > 0.0
+        )
+        self._guard_slot = torch.tensor([-1], dtype=torch.long, device=self.device)
+        self._guard_prev = torch.full((len(self.allowed),), -1, dtype=torch.long, device=self.device)
+        self._guard_fired = torch.zeros(1, dtype=torch.long, device=self.device)
+        self._guard_temp = torch.zeros(1, dtype=torch.float32, device=self.device)
+        self._guard_gumbel = [torch.zeros(len(a), dtype=torch.float32, device=self.device) for a in self.allowed]
+        self._repeat_slot = len(self.allowed) - 1
+        self._prev_action: list[int] | None = None
+        self._next_temp = float(self.config.base_action_temperature)
 
     def _open_ring(self) -> None:
         from ora_ora.serving.gdn_transport_ring import (
@@ -1457,6 +1512,14 @@ class DirectActorRunner:
     def reset_episode(self) -> None:
         self.suffix.reset()
         self.verifier.reset()
+        if hasattr(self, "_guard_slot"):
+            self._repeat_slot = len(self.allowed) - 1
+            self._prev_action = None
+            self._next_temp = float(self.config.base_action_temperature)
+            self._guard_slot.fill_(-1)
+            self._guard_prev.fill_(-1)
+            self._guard_fired.zero_()
+            self._guard_temp.fill_(self._next_temp)
         for tensor in self._live_state():
             tensor.zero_()
         window = getattr(self.mamba_pool.mamba_cache, "intermediate_conv_window", None)
@@ -1658,11 +1721,42 @@ class DirectActorRunner:
         self._input.copy_(token)
         return self.model_runner.forward(self._decode_batch(index, position))
 
+    def _prepare_anti_stall(self) -> None:
+        if not getattr(self, "_anti_stall_enabled", False):
+            return
+        if self.config.prevent_repeats and self._prev_action is not None:
+            self._guard_slot.fill_(self._repeat_slot)
+            self._guard_prev.copy_(self._torch.tensor(self._prev_action, dtype=self._torch.long, device=self.device))
+        else:
+            self._guard_slot.fill_(-1)
+        self._guard_fired.zero_()
+        temp = float(self._next_temp) if self._next_temp > 0.0 else 0.0
+        self._guard_temp.fill_(temp)
+        if temp > 0.0:
+            for slot_idx in range(1, len(self._guard_gumbel)):
+                g = self._guard_gumbel[slot_idx]
+                g.exponential_().clamp_min_(1e-9).log_().neg_()
+
+    def _update_anti_stall(self, tokens: list[int], fired: bool) -> None:
+        if not getattr(self, "_anti_stall_enabled", False):
+            return
+        if fired:
+            self._bump_diag("anti_stall_guard_fires")
+        repeated = fired or (self._prev_action is not None and tokens == self._prev_action)
+        if self.config.prevent_repeats:
+            n = len(tokens)
+            self._repeat_slot = max(self._repeat_slot - 1, 0) if fired else min(self._repeat_slot + 1, n - 1)
+            self._prev_action = list(tokens)
+        if self.config.adaptive_action_temperature:
+            base_t = float(self.config.base_action_temperature)
+            self._next_temp = min(self._next_temp + 0.1, 1.0) if repeated else max(self._next_temp - 0.1, base_t)
+
     def _decode_action(self, logits, base, position):
+        self._prepare_anti_stall()
         slots = len(self.allowed)
         verify_w = self.config.verify_width
         tokens = self.tokens
-        tokens[:1].copy_(_pick(logits, self.allowed[0]))
+        tokens[:1].copy_(_pick_slot(logits, self.allowed[0], 0, self))
         verified = 0
         if self.config.temporal_repeat:
             if self.verifier.previous is None:
@@ -1674,7 +1768,11 @@ class DirectActorRunner:
                     else:
                         self._block(base + 4, position + 4, 3)
             else:
-                verified = self.verifier.verify(tokens, lambda: self._block(base, position, verify_w))
+                if (getattr(self, "_anti_stall_enabled", False) and self.config.prevent_repeats
+                        and self._prev_action is not None and self._repeat_slot < verify_w):
+                    verified = 0
+                else:
+                    verified = self.verifier.verify(tokens, lambda: self._block(base, position, verify_w))
 
         # Slot four is already known after consuming slot three.
         defer_last = self.config.lazy_suffix and self.config.temporal_repeat and verified < slots
@@ -1684,7 +1782,7 @@ class DirectActorRunner:
             out = self._decode_one(tokens[i:i+1], base + i, position + i)
             hits += int(out.can_run_graph)
             if i + 1 < slots:
-                prediction = _pick(out.logits_output.next_token_logits[0], self.allowed[i + 1])
+                prediction = _pick_slot(out.logits_output.next_token_logits[0], self.allowed[i + 1], i + 1, self)
                 tokens[i+1:i+2].copy_(prediction)
         if self.config.temporal_repeat:
             self.verifier.remember(tokens)
@@ -1695,6 +1793,8 @@ class DirectActorRunner:
                 hits += int(self._decode_one(token, base + i, position + i).can_run_graph)
             consumed += 2
         self.physical_tokens += consumed
+        if getattr(self, "_anti_stall_enabled", False):
+            self._update_anti_stall(tokens.tolist(), bool(self._guard_fired.item()))
         return hits, verified
 
     def _bump_diag(self, key: str, delta: int = 1) -> None:

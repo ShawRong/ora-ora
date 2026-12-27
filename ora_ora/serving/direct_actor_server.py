@@ -189,6 +189,14 @@ class DirectBackend:
         verify_shm_checksum: bool = False,
     ):
         self.runner = runner
+        cfg = getattr(runner, "config", None)
+        allows_temp = bool(
+            cfg is not None and (
+                getattr(cfg, "adaptive_action_temperature", False)
+                or float(getattr(cfg, "base_action_temperature", 0.0) or 0.0) > 0.0
+            )
+        )
+        self.action_temperature_max = 1.0 if allows_temp else 0.0
         self.context = None
         self.prompt = None
         self.shm_receiver = shm_receiver
@@ -287,7 +295,8 @@ class DirectBackend:
         try:
             temperature = getattr(observation, "action_temperature", None)
             eff_temp = getattr(observation, "temperature", None) if temperature is None else temperature
-            if eff_temp not in (None, 0) and os.environ.get("ORA_DIRECT_FORCE_GREEDY", "0") != "1":
+            if (eff_temp not in (None, 0) and self.action_temperature_max <= 0.0
+                    and os.environ.get("ORA_DIRECT_FORCE_GREEDY", "0") != "1"):
                 raise ValueError("DirectActor supports greedy action decoding only")
             want_debug = bool(self.context is not None and self.context.debug_fields)
             exact_route = want_debug and os.environ.get("ORA_DIRECT_EXACT_ROUTE_STATS", "0") == "1"
@@ -464,6 +473,9 @@ def main(runner_cls, config_cls):
         verify_width=int(os.environ.get("ORA_VERIFY_WIDTH", "4")),
         post_response_suffix=os.environ.get("ORA_POST_RESPONSE_SUFFIX", "1") == "1",
         max_text_tokens=int(getattr(args, "max_text_tokens", 2048)),
+        prevent_repeats=os.environ.get("ORA_PREVENT_REPEATS", "1") == "1",
+        adaptive_action_temperature=os.environ.get("ORA_ADAPTIVE_ACTION_TEMP", "1") == "1",
+        base_action_temperature=float(os.environ.get("ORA_ACTION_TEMPERATURE", "0.05")),
     )
     with runner_cls(config) as runner:
         asyncio.run(serve_actor(runner, args))
