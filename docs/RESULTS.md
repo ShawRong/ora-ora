@@ -48,9 +48,14 @@ from **`3/10 (30%)`** to **`10/10 (100%)`** at `54.37 ms` with zero latency over
 `W8A8` matches `W8A16` on canonical-camera tasks (`18/20`) at `49.77 ms` (`20.09 Hz`), but FP8 activation quantization
 affects out-of-distribution `798`-token puzzle cameras (`8/10 → 3/10`), making strict `W8A16` the flagship default.*
 
-> **Hetero-Precision 9-Kernel Runs (In Progress):** 30-episode `abc-sim suite1` evaluations pairing the 9-kernel
-> `DirectActor` NVFP4 Actor (`W8A16` and `W8A8`) with an `FP8` Thinker over `pinned_shm` are currently running and
-> will be added to this table upon completion.
+**Hetero-Precision 9-Kernel Closed-Loop (`FP8 Thinker` + `9-Kernel NVFP4 DirectActor` over `pinned_shm`):**
+
+| Pair (`9-Kernel NVFP4 DirectActor` + `FP8 Thinker`) | **SR / 30 (`<=30s / <=45s`)** | **Canonical 20 / Puzzles 10** | **Server P50 (Hz)** | **WS+JPEG P50** | **Mid-Ep Stall** | **Cross-Precision GDN Sync** |
+|---|---:|---:|---:|---:|---:|---:|
+| **`9-Kernel Strict W8A16` + `FP8 Thinker`** | `22/30 (73.3%)` (`12 / 22`) | `18/20` / `4/10` | **`52.02 ms` (`19.22 Hz`, `1.87×`)** | `56.48 ms` | **`0.0 ms`** | **`170/170 (100%)`** (`0.70 / 1.45 ms`) |
+| **`9-Kernel Opt-In W8A8` + `FP8 Thinker`** | **`23/30 (76.7%)`** (`16 / 22`) | **`19/20`** / `4/10` | **`47.64 ms` (`20.99 Hz`, `2.05×`)** | `52.22 ms` | **`0.0 ms`** | **`160/160 (100%)`** (`0.43 / 1.45 ms`) |
+
+*Both 9-kernel hetero-precision runs completed `30/30` episodes with `0` errors, `0` CUDA errors, all 9 SM120 kernels active (`-2.15 ms` W8A16 and `-2.13 ms` W8A8 closed-loop speedup vs 7-kernel), and `100%` finite cross-precision `51.51 MB` GDN transfers. Notably, pairing `FP8 Thinker` with `W8A8` Actor lifted SR from `21/30 → 23/30` (`19/20` canonical) at `47.64 ms` (`20.99 Hz`, `2.05×` vs TRT-LLM), while **same-precision `NVFP4 Thinker + NVFP4 Strict W8A16 Actor`** remains the highest-accuracy flagship (`26/30`, `8/10` puzzles, faster Thinker `213.8 ms` vs `306.7 ms` P50) because matching weights avoid subtle cross-precision GDN recurrent-state drift on hard OOD puzzles.*
 
 ## 2. Transport, Vision, Single-GPU Shared & Multi-Robot Measurements
 
