@@ -23,6 +23,11 @@ def _check(t: Any, device: Any, dtype: Any, size: int, alignment: int = 1) -> No
 _MODULE_EXPORTS: dict[str, str] = {
     "HybridFP8VisionSM120": "vit_fp8_sm120",
     "install_hybrid_fp8_vision": "vit_fp8_sm120",
+    "VitW16A16SM120Engine": "vit_w16a16_sm120",
+    "vit_h16816_gemm": "vit_w16a16_sm120",
+    "vit_fa_d72_fp16": "vit_w16a16_sm120",
+    "vit_fused_qk_rope_inplace": "vit_w16a16_sm120",
+    "vit_fused_add_ln_d1152": "vit_w16a16_sm120",
     "FusedNormQuantNVFP4SM120": "fused_norm_nvfp4_sm120",
     "DualPassFP8LinearSM120": "fp8_fp16acc_sm120",
     "SingleGemmThreeTermNVFP4SM120": "fp8_fp16acc_sm120",

@@ -58,7 +58,8 @@ class DirectBackend:
         from ora.inference.streaming.backend import BackendActionResult, BackendDebugEvent, BackendRouteEvent, Route
 
         temperature = observation.action_temperature
-        if (observation.temperature if temperature is None else temperature) not in (None, 0):
+        eff_temp = observation.temperature if temperature is None else temperature
+        if eff_temp not in (None, 0) and os.environ.get("ORA_DIRECT_FORCE_GREEDY", "0") != "1":
             raise ValueError("DirectActor supports greedy action decoding only")
         want_debug = bool(self.context.debug_fields)
         exact_route = want_debug and os.environ.get("ORA_DIRECT_EXACT_ROUTE_STATS", "0") == "1"
@@ -71,7 +72,12 @@ class DirectBackend:
                                   timing={"total_ms": result.total_ms})
         if want_debug:
             diag = self.runner.diagnostics() if hasattr(self.runner, "diagnostics") else {}
+            if os.environ.get("ORA_DIRECT_LOG_DIAG") == "1" and self.runner.turn in (2, 10):
+                import sys
+                print(f"[direct_actor_diag] turn={self.runner.turn} {diag}", file=sys.stderr, flush=True)
+            last_route = getattr(self.runner, "_last_route_stats", None)
             fields = {
+                **(last_route if isinstance(last_route, dict) else {}),
                 **(stats or {}),
                 "server.turn_ms": result.total_ms,
                 "server.resident_tokens": self.runner.resident_tokens,
@@ -79,6 +85,13 @@ class DirectBackend:
                 **{f"server.{k}": v for k, v in diag.items()},
             }
             yield BackendDebugEvent(fields=fields)
+        cfg = getattr(self.runner, "config", None)
+        if (getattr(cfg, "post_response_suffix", True)
+                and getattr(getattr(self.runner, "suffix", None), "pending", None) is not None
+                and hasattr(self.runner, "flush_suffix")):
+            self.runner.flush_suffix()
+            if hasattr(self.runner, "_bump_diag"):
+                self.runner._bump_diag("post_response_suffix_flushes")
 
 
 def parse_args(argv=None):
@@ -121,15 +134,27 @@ async def serve_actor(runner, args):
     await server.run()
 
 
+def _default_temporal_repeat() -> bool:
+    raw = os.environ.get("ORA_MTP_DRAFTER_CKPT")
+    if raw is None or not raw.strip():
+        return True
+    if raw.strip().lower() in ("0", "off", "false", "none", "disabled"):
+        return False
+    return is_temporal_repeat(raw)
+
+
 def main(runner_cls, config_cls):
     args = parse_args()
     config = config_cls(
         checkpoint=args.checkpoint, profile=args.profile, mem_fraction=args.mem_fraction,
-        max_context_tokens=args.max_context_tokens, temporal_repeat=is_temporal_repeat(),
+        max_context_tokens=args.max_context_tokens, temporal_repeat=_default_temporal_repeat(),
         enable_gdn_ring=os.environ.get("ORA_GDN_TRANSPORT") == "pinned_shm",
         ring_slots=int(os.environ.get("ORA_GDN_RING_SLOTS", "4")),
         verify_checksum=os.environ.get("ORA_GDN_VERIFY_CHECKSUM") == "1",
         fast_w8a8_prefill=os.environ.get("ORA_MIXED_PREFILL_W8A8", "1") == "1",
+        vit_w16a16=os.environ.get("ORA_VIT_W16A16", "1") == "1",
+        verify_width=int(os.environ.get("ORA_VERIFY_WIDTH", "4")),
+        post_response_suffix=os.environ.get("ORA_POST_RESPONSE_SUFFIX", "1") == "1",
     )
     with runner_cls(config) as runner:
         asyncio.run(serve_actor(runner, args))
