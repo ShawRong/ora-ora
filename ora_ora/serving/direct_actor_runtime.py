@@ -301,6 +301,14 @@ class _DualProjection:
         return pad(result, (0, 0, 0, _PREFILL_BUCKET - _LIVE_ROWS))
 
 
+class _PreQuantTuple(tuple):
+    """Tagged tuple carrying pre-quantized / pre-scaled activations from fused input_layernorm."""
+
+    @property
+    def shape(self):
+        return self[0].shape
+
+
 class _W8A8Prefill:
     # Single-pass strict W8A8 FP8-FP16-acc prefill with periodic K-tile FP32 promotion.
     def __init__(self, device, counters: dict[str, int] | None = None):
@@ -311,7 +319,16 @@ class _W8A8Prefill:
         self.mod.preallocate_buffers(max_m=_PREFILL_BUCKET, k=4096, device=device)
 
     def apply(self, layer, x, bias=None):
-        if bias is not None or x.shape != (_PREFILL_BUCKET, 4096):
+        if bias is not None:
+            raise ValueError("Unexpected W8A8 prefill bias")
+        if isinstance(x, _PreQuantTuple) and len(x) == 2:
+            q_fp8, scale_a = x
+            if q_fp8.shape != (_PREFILL_BUCKET, 4096):
+                raise ValueError("Unexpected pre-quantized W8A8 prefill bucket")
+            if self.counters is not None:
+                self.counters["w8a8_prefill_hits"] += 1
+            return self.mod.w8a8_gemm_fp16acc_sm120(q_fp8, layer.weight, scale_a, layer.row_scale.view(-1))
+        if x.shape != (_PREFILL_BUCKET, 4096):
             raise ValueError("Unexpected W8A8 prefill bucket")
         if self.counters is not None:
             self.counters["w8a8_prefill_hits"] += 1
@@ -328,7 +345,16 @@ class _W8A16Prefill:
         self.mod.preallocate_buffers(max_m=_PREFILL_BUCKET, k=4096, device=device)
 
     def apply(self, layer, x, bias=None):
-        if bias is not None or x.shape != (_PREFILL_BUCKET, 4096):
+        if bias is not None:
+            raise ValueError("Unexpected W8A16 prefill bias")
+        if isinstance(x, _PreQuantTuple) and len(x) >= 2:
+            x_f16, scale_a = x[0], x[1]
+            if x_f16.shape != (_PREFILL_BUCKET, 4096):
+                raise ValueError("Unexpected pre-scaled W8A16 prefill bucket")
+            if self.counters is not None:
+                self.counters["w8a16_prefill_hits"] += 1
+            return self.mod.w8a16_prefill_gemm_prepped_sm120(x_f16, scale_a, layer.weight, layer.row_scale.view(-1))
+        if x.shape != (_PREFILL_BUCKET, 4096):
             raise ValueError("Unexpected W8A16 prefill bucket")
         if self.counters is not None:
             self.counters["w8a16_prefill_hits"] += 1
@@ -532,8 +558,13 @@ def _install_sm120_gdn_kernels(
             conv_state, ssm_state, conv_w, conv_bias, a_log, dt_bias, norm_w = params
 
             # 1. Fixed-bucket action prefill (917 live rows inside 928 padded bucket)
-            if getattr(runner, "_in_fixed_prefill", False) and hidden_states.ndim == 2 and hidden_states.shape[0] == _PREFILL_BUCKET:
-                qkvz, ba = self._forward_input_proj(hidden_states)
+            hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+            if getattr(runner, "_in_fixed_prefill", False) and hs.ndim == 2 and hs.shape[0] == _PREFILL_BUCKET:
+                if isinstance(hidden_states, _PreQuantTuple):
+                    qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    ba, _ = self.in_proj_ba(hidden_states)
+                else:
+                    qkvz, ba = self._forward_input_proj(hidden_states)
                 gdn_mod.gdn_prefill_sm120(
                     qkvz[:_LIVE_ROWS], ba[:_LIVE_ROWS],
                     conv_state, conv_w, a_log, dt_bias, ssm_state, norm_w,
@@ -589,6 +620,141 @@ def _install_sm120_gdn_kernels(
         resources.callback(setattr, q35.Qwen3_5GatedDeltaNet, "forward", orig_forward)
         q35.Qwen3_5GatedDeltaNet.forward = _hooked_gdn_forward
         runner._gdn_sm120_refs = (cache_idx, has_init_true, prefill_out, layer_params)
+        return True
+    except Exception:
+        return False
+
+
+def _install_sm120_attn_kernels(
+    runner: DirectActorRunner,
+    resources: ExitStack,
+    counters: dict[str, Any] | None = None,
+) -> bool:
+    """Wire strict-lossless SM120 8-layer Full-Attention fusion (prefill M=917, verify/suffix M=2..5, decode M=1)."""
+    if os.environ.get("ORA_OPT_KERNELS", "1").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if os.environ.get("ORA_ATTN_SM120", "1").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    import importlib
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        return False
+    try:
+        attn_mod = importlib.import_module("ora_ora.kernels.attn_sm120")
+        import sglang.srt.models.qwen3_5 as q35
+
+        attn_mod.preallocate_attn_sm120(
+            device=runner.device,
+            max_m=max(1024, _PREFILL_BUCKET),
+            max_kv=min(max(4096, runner.config.max_context_tokens), 8192),
+        )
+        kv_i32 = runner._kv.to(dtype=torch.int32).contiguous()
+        prefill_out = torch.zeros((_PREFILL_BUCKET, 4096), dtype=torch.bfloat16, device=runner.device)
+        indptr_cache: dict[int, torch.Tensor] = {}
+
+        def _get_indptr(kv_len: int) -> torch.Tensor:
+            t = indptr_cache.get(kv_len)
+            if t is None:
+                t = torch.tensor([0, kv_len], dtype=torch.int32, device=runner.device)
+                indptr_cache[kv_len] = t
+            return t
+
+        layer_params: dict[int, tuple[Any, ...]] = {}
+        kv_pool = runner.model_runner.token_to_kv_pool
+        for mod in runner.model_runner.model.modules():
+            if isinstance(mod, q35.Qwen3_5AttentionDecoderLayer):
+                if (mod.num_heads != 16 or mod.num_kv_heads != 4 or mod.head_dim != 256
+                        or int(getattr(mod.rotary_emb, "rotary_dim", 0)) != 64):
+                    continue
+                k_cache, v_cache = kv_pool.get_kv_buffer(mod.layer_id)
+                if k_cache.dtype != torch.bfloat16 or v_cache.dtype != torch.bfloat16:
+                    continue
+                q_w = mod.q_norm.weight.detach().contiguous()
+                k_w = mod.k_norm.weight.detach().contiguous()
+                cos_sin = mod.rotary_emb.cos_sin_cache.detach().float().contiguous()
+                axis_map = getattr(mod.rotary_emb, "axis_map", None)
+                if axis_map is not None:
+                    axis_map = axis_map.detach().to(device=runner.device, dtype=torch.int32).contiguous()
+                layer_params[mod.layer_id] = (
+                    k_cache, v_cache, q_w, k_w, cos_sin, axis_map,
+                    float(mod.q_norm.variance_epsilon), float(mod.scaling), bool(mod.attn_output_gate),
+                )
+
+        if not layer_params:
+            return False
+
+        orig_self_attn = q35.Qwen3_5AttentionDecoderLayer.self_attention
+
+        def _hooked_self_attention(self, positions, hidden_states, forward_batch):
+            params = layer_params.get(self.layer_id)
+            if params is None:
+                return orig_self_attn(self, positions, hidden_states, forward_batch)
+            k_cache, v_cache, q_w, k_w, cos_sin, axis_map, eps, scaling, has_gate = params
+            hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+
+            # 1. Fixed-bucket action prefill (917 live rows inside 928 padded bucket)
+            if getattr(runner, "_in_fixed_prefill", False) and hs.ndim == 2 and hs.shape[0] == _PREFILL_BUCKET:
+                qkv, _ = self.qkv_proj(hidden_states)
+                base = runner.resident_tokens + _LIVE_ROWS
+                out_loc = kv_i32[runner.resident_tokens : base]
+                pos_live = positions[:, :_LIVE_ROWS] if positions.ndim == 2 else positions[:_LIVE_ROWS]
+                attn_mod.attn_sm120_forward(
+                    qkv[:_LIVE_ROWS], q_w, k_w, cos_sin, pos_live, out_loc, k_cache, v_cache,
+                    kv_i32[:base], _get_indptr(base),
+                    eps=eps, has_gate=has_gate, causal=True, scale=scaling,
+                    mrope_axis_map=(axis_map if pos_live.ndim == 2 else None),
+                    max_kv_len=base, out=prefill_out[:_LIVE_ROWS].view(_LIVE_ROWS, 16, 256),
+                    reserved_skip_index=0,
+                )
+                if counters is not None:
+                    counters["attn_sm120_hits"] = counters.get("attn_sm120_hits", 0) + 1
+                    counters["attn_sm120_prefill_hits"] = counters.get("attn_sm120_prefill_hits", 0) + 1
+                return self.o_proj(prefill_out)[0]
+
+            # 2. Captured _ActionBlock (suffix width=2/3 or verify width=4/5 in ONE causal launch!)
+            active_block = getattr(runner, "_active_action_block", None)
+            if active_block is not None and hs.ndim == 2 and 1 <= hs.shape[0] <= 8:
+                qkv, _ = self.qkv_proj(hidden_states)
+                width = int(hs.shape[0])
+                base = active_block.key[0]
+                kv_len = base + width
+                out_loc = kv_i32[base:kv_len]
+                pos_in = positions[:, :width] if positions.ndim == 2 else positions[:width]
+                attn_out = attn_mod.attn_sm120_forward(
+                    qkv, q_w, k_w, cos_sin, pos_in, out_loc, k_cache, v_cache,
+                    kv_i32[:kv_len], _get_indptr(kv_len),
+                    eps=eps, has_gate=has_gate, causal=True, scale=scaling,
+                    mrope_axis_map=(axis_map if pos_in.ndim == 2 else None),
+                    max_kv_len=kv_len, reserved_skip_index=0,
+                )
+                if counters is not None:
+                    counters["attn_sm120_hits"] = counters.get("attn_sm120_hits", 0) + 1
+                    counters["attn_sm120_decode_hits"] = counters.get("attn_sm120_decode_hits", 0) + 1
+                return self.o_proj(attn_out.reshape(width, 4096))[0]
+
+            # 3. Single-token decode M=1
+            if hs.ndim == 2 and hs.shape[0] == 1 and forward_batch.forward_mode.is_decode():
+                qkv, _ = self.qkv_proj(hidden_states)
+                kv_len = int(forward_batch.seq_lens_cpu[0])
+                out_loc = forward_batch.out_cache_loc[:1]
+                attn_out = attn_mod.attn_sm120_forward(
+                    qkv, q_w, k_w, cos_sin, positions, out_loc, k_cache, v_cache,
+                    kv_i32[:kv_len], _get_indptr(kv_len),
+                    eps=eps, has_gate=has_gate, causal=True, scale=scaling,
+                    mrope_axis_map=(axis_map if positions.ndim == 2 else None),
+                    max_kv_len=kv_len, reserved_skip_index=0,
+                )
+                if counters is not None:
+                    counters["attn_sm120_hits"] = counters.get("attn_sm120_hits", 0) + 1
+                    counters["attn_sm120_decode_hits"] = counters.get("attn_sm120_decode_hits", 0) + 1
+                return self.o_proj(attn_out.reshape(1, 4096))[0]
+
+            return orig_self_attn(self, positions, hidden_states, forward_batch)
+
+        resources.callback(setattr, q35.Qwen3_5AttentionDecoderLayer, "self_attention", orig_self_attn)
+        q35.Qwen3_5AttentionDecoderLayer.self_attention = _hooked_self_attention
+        runner._attn_sm120_refs = (kv_i32, prefill_out, indptr_cache, layer_params)
         return True
     except Exception:
         return False
@@ -757,36 +923,127 @@ class _ActionBlock:
                 t.copy_(original)
 
 
-def _fuse_layer(layer):
+def _fuse_layer(layer, *, runner=None, counters: dict[str, Any] | None = None,
+                w3_mod=None, use_cached_load: bool = False, prefill_scratch=None):
     from ora_ora.kernels import FusedNormQuantNVFP4SM120 as fused
 
     norm, mlp = layer.post_attention_layernorm, layer.mlp
     gate, down = mlp.gate_up_proj, mlp.down_proj
     original = norm.forward
 
-    def normalize(x, residual=None, *args, **kwargs):
-        if residual is None or len(x) < 64 or args or kwargs.get("post_residual_addition") is not None:
+    def normalize(x, residual=None, post_residual_addition=None, *args, **kwargs):
+        if residual is None or post_residual_addition is not None or args or kwargs.get("post_residual_addition") is not None:
+            return original(x, residual, *args, **kwargs) if post_residual_addition is None else original(x, residual, post_residual_addition, *args, **kwargs)
+        # Small-M decode/verify/suffix (M < 64): Wave-3 fused Add+RMSNorm+NVFP4 eliminates ~148 FusedAddRMSNorm + ~148 quant launches!
+        if w3_mod is not None and x.ndim == 2 and 0 < x.shape[0] < 64 and x.shape[1] == 4096:
+            q, scales = w3_mod.fused_add_rmsnorm_quant_sm120(
+                x, residual, norm.weight,
+                mode="nvfp4", global_sf=gate.input_scale_inv,
+                eps=norm.variance_epsilon, add_one_weight=True,
+            )
+            if counters is not None:
+                counters["wave3_epilogue_hits"] = counters.get("wave3_epilogue_hits", 0) + 1
+                counters["wave3_norm_quant_hits"] = counters.get("wave3_norm_quant_hits", 0) + 1
+            return (q, scales), residual
+        if len(x) < 64:
             return original(x, residual, *args, **kwargs)
         q, scales, updated = fused.gemma(x, residual, norm.weight, gate.input_scale_inv, norm.variance_epsilon)
         return (q, scales), updated
 
     def project(x):
-        packed = fused.silu_awq(gate(x)[0], down.pre_quant_scale, down.input_scale_inv)
+        gate_out = gate(x)[0]
+        # Small-M decode/verify/suffix (M < 64): Wave-3 PDL + cooperative pad-SF SiLU*Mul+AWQ+NVFP4; M >= 64 keeps 11.2 us awq<256>.
+        if w3_mod is not None and gate_out.ndim == 2 and 0 < gate_out.shape[0] < 64:
+            packed = w3_mod.fused_silu_mul_nvfp4_quant_sm120(
+                gate_out, down.input_scale_inv,
+                pre_quant_scale=down.pre_quant_scale,
+                use_cached_load=use_cached_load,
+            )
+            if counters is not None:
+                counters["wave3_epilogue_hits"] = counters.get("wave3_epilogue_hits", 0) + 1
+                counters["wave3_silu_fp4_hits"] = counters.get("wave3_silu_fp4_hits", 0) + 1
+            return down(packed)[0]
+        packed = fused.silu_awq(gate_out, down.pre_quant_scale, down.input_scale_inv)
         return down(packed)[0]
 
     gate._accepts_prequantized_fp4 = down._accepts_prequantized_fp4 = True
     norm.forward = normalize
     mlp.forward = project
 
+    # Fuse input_layernorm + FP8/FP16 prefill quant/prep across all 32 layers during fixed-bucket prefill!
+    if w3_mod is not None and runner is not None and hasattr(layer, "input_layernorm"):
+        in_norm = layer.input_layernorm
+        orig_in_norm = in_norm.forward
+        q_fp8_buf, x_f16_buf, scale_buf = prefill_scratch if prefill_scratch is not None else (None, None, None)
 
-def _install_fusions(model, resources):
+        def normalize_input(x, residual=None, post_residual_addition=None, *args, **kwargs):
+            if (getattr(runner, "_in_fixed_prefill", False)
+                    and post_residual_addition is None and not args and kwargs.get("post_residual_addition") is None
+                    and x.ndim == 2 and x.shape == (_PREFILL_BUCKET, 4096)):
+                prefill_mode = getattr(runner, "_fixed_prefill_linear_mode", None)
+                if prefill_mode == "w8a8":
+                    q_fp8, scale_a = w3_mod.fused_add_rmsnorm_quant_sm120(
+                        x, residual, in_norm.weight,
+                        mode="w8a8_fp8", eps=in_norm.variance_epsilon, add_one_weight=True,
+                        out_main=q_fp8_buf, out_scale=scale_buf,
+                    )
+                    if counters is not None:
+                        counters["wave3_epilogue_hits"] = counters.get("wave3_epilogue_hits", 0) + 1
+                        counters["wave3_norm_quant_hits"] = counters.get("wave3_norm_quant_hits", 0) + 1
+                    pq = _PreQuantTuple((q_fp8, scale_a))
+                    return pq if residual is None else (pq, residual)
+                if prefill_mode == "w8a16":
+                    x_f16, scale_a = w3_mod.fused_add_rmsnorm_quant_sm120(
+                        x, residual, in_norm.weight,
+                        mode="w8a16_fp16", eps=in_norm.variance_epsilon, add_one_weight=True,
+                        out_main=x_f16_buf, out_scale=scale_buf,
+                    )
+                    if counters is not None:
+                        counters["wave3_epilogue_hits"] = counters.get("wave3_epilogue_hits", 0) + 1
+                        counters["wave3_norm_quant_hits"] = counters.get("wave3_norm_quant_hits", 0) + 1
+                    pq = _PreQuantTuple((x_f16, scale_a))
+                    return pq if residual is None else (pq, residual)
+            if post_residual_addition is None:
+                return orig_in_norm(x, residual, *args, **kwargs) if residual is not None else orig_in_norm(x, *args, **kwargs)
+            return orig_in_norm(x, residual, post_residual_addition, *args, **kwargs)
+
+        in_norm.forward = normalize_input
+
+
+def _install_fusions(model, resources, *, runner=None, counters: dict[str, Any] | None = None):
     from ora.inference.trtllm import fp8_weights
 
     layers = model.model.layers
     if not all(layer.mlp.gate_up_proj.pre_quant_scale.eq(1).all() for layer in layers):
         return False
+    w3_mod = None
+    use_cached_load = os.environ.get("ORA_WAVE3_K1_CACHED_LOAD", "0").strip().lower() in ("1", "true", "yes", "on")
+    prefill_scratch = None
+    if (os.environ.get("ORA_OPT_KERNELS", "1").strip().lower() in ("1", "true", "yes", "on")
+            and os.environ.get("ORA_WAVE3_EPILOGUE_SM120", "1").strip().lower() in ("1", "true", "yes", "on")):
+        try:
+            import importlib
+            import torch
+
+            w3_mod = importlib.import_module("ora_ora.kernels.wave3_epilogue_norm_sm120")
+            w3_mod.preallocate_wave3_epilogue_sm120()
+            dev = layers[0].post_attention_layernorm.weight.device
+            # Single L2-resident prefill scratch reused across all 32 layers on the capture stream.
+            prefill_scratch = (
+                torch.empty((_PREFILL_BUCKET, 4096), dtype=torch.float8_e4m3fn, device=dev),
+                torch.empty((_PREFILL_BUCKET, 4096), dtype=torch.float16, device=dev),
+                torch.empty((_PREFILL_BUCKET,), dtype=torch.float32, device=dev),
+            )
+        except Exception:
+            w3_mod = None
+            prefill_scratch = None
     for layer in layers:
-        _fuse_layer(layer)
+        _fuse_layer(
+            layer, runner=runner, counters=counters,
+            w3_mod=w3_mod, use_cached_load=use_cached_load, prefill_scratch=prefill_scratch,
+        )
+    if runner is not None and prefill_scratch is not None:
+        runner._wave3_prefill_scratch = prefill_scratch
     original = fp8_weights._launch_config
     resources.callback(setattr, fp8_weights, "_launch_config", original)
     fp8_weights._launch_config = lambda n, k: (8, 2048, 8) if n == k == 4096 else original(n, k)
@@ -1202,6 +1459,11 @@ class _FixedAction:
                     continue
                 scope.callback(setattr, module, "quant_method", method)
                 module.quant_method = projection
+            prev_lin_mode = getattr(runner, "_fixed_prefill_linear_mode", None)
+            runner._fixed_prefill_linear_mode = (
+                "w8a8" if w8a8_prefill is not None else ("w8a16" if w8a16_prefill is not None else None)
+            )
+            scope.callback(setattr, runner, "_fixed_prefill_linear_mode", prev_lin_mode)
             self.graphs = [_record(start), block.graph]
         restore_count = self.verify_width - 1
         self.graphs.extend(_record(partial(restore, i)) for i in range(restore_count))
@@ -1294,6 +1556,12 @@ class DirectActorRunner:
             "gdn_sm120_hits": 0,
             "gdn_sm120_prefill_hits": 0,
             "gdn_sm120_decode_hits": 0,
+            "wave3_epilogue_hits": 0,
+            "wave3_silu_fp4_hits": 0,
+            "wave3_norm_quant_hits": 0,
+            "attn_sm120_hits": 0,
+            "attn_sm120_prefill_hits": 0,
+            "attn_sm120_decode_hits": 0,
             "vit_bf16_verified": False,
             "vit_w16a16_active": False,
             "vit_w16a16_hits": 0,
@@ -1342,6 +1610,7 @@ class DirectActorRunner:
         self._start_worker(self._settings(serve, checkpoint))
         self._allocate()
         self._sm120_gdn_kernels = _install_sm120_gdn_kernels(self, self._resources, counters=self._diag)
+        self._sm120_attn_kernels = _install_sm120_attn_kernels(self, self._resources, counters=self._diag)
         self.fsq_decoder = FsqGpuGraphDecoder.from_policy(self.policy, device=self.device)
         self._resources.callback(self.fsq_decoder.close)
         self._jpeg = self._resources.enter_context(ThreadPoolExecutor(max_workers=3))
@@ -1424,7 +1693,9 @@ class DirectActorRunner:
                 and torch.cuda.get_device_capability() == (12, 0) and shutil.which(nvcc)
                 and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph")
                 and int(torch.version.cuda.split(".")[0]) >= 13):
-            self._can_capture = _install_fusions(self.model_runner.model, self._resources)
+            self._can_capture = _install_fusions(
+                self.model_runner.model, self._resources, runner=self, counters=self._diag
+            )
         if self.config.strict_bf16_vit:
             self._diag["vit_bf16_verified"] = verify_strict_bf16_vit(self.model_runner.model.visual)
         self._sm120_decode_kernels = _install_sm120_decode_kernels(self._resources, counters=self._diag)

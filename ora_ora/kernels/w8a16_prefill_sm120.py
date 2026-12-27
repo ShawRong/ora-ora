@@ -37,4 +37,19 @@ def w8a16_prefill_linear_sm120(
     return _get_impl().w8a16_prefill_linear_sm120(x, w_fp8, w_scale, out=out, so_path=so_path)
 
 
+def w8a16_prefill_gemm_prepped_sm120(
+    x_f16: Any,
+    scale_a: Any,
+    w_fp8: Any,
+    w_scale: Any,
+    out: Any = None,
+    *,
+    so_path: Optional[Path] = None,
+) -> Any:
+    """Strict-W8A16 SM120 wide GEMM consuming pre-scaled (x_f16, scale_a) from fused norm+prep."""
+    if not (getattr(x_f16, "is_cuda", False) and getattr(w_fp8, "is_cuda", False) and getattr(w_scale, "is_cuda", False)):
+        raise ValueError("Expected CUDA tensors on SM120")
+    return _get_impl().w8a16_prefill_gemm_prepped_sm120(x_f16, scale_a, w_fp8, w_scale, out=out, so_path=so_path)
+
+
 preallocate_w8a16_prefill_buffers = preallocate_buffers

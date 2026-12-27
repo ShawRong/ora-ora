@@ -45,6 +45,15 @@ _MODULE_EXPORTS: dict[str, str] = {
     "per_token_quant_fp8_fp16safe": "w8a8_prefill_fp16acc_sm120",
     "w8a8_gemm_fp16acc_sm120": "w8a8_prefill_fp16acc_sm120",
     "w8a8_prefill_linear_fp16acc": "w8a8_prefill_fp16acc_sm120",
+    "fused_silu_mul_nvfp4_quant_sm120": "wave3_epilogue_norm_sm120",
+    "fused_silu_mul_dual_fp4_sm120": "wave3_epilogue_norm_sm120",
+    "fused_add_rmsnorm_quant_sm120": "wave3_epilogue_norm_sm120",
+    "preallocate_wave3_epilogue_sm120": "wave3_epilogue_norm_sm120",
+    "fused_qknorm_mrope_kvappend_sm120": "attn_sm120",
+    "attn_decode_sm120": "attn_sm120",
+    "attn_prefill_sm120": "attn_sm120",
+    "attn_sm120_forward": "attn_sm120",
+    "preallocate_attn_sm120": "attn_sm120",
 }
 
 

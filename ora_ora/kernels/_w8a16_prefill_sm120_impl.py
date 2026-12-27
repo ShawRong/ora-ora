@@ -192,3 +192,55 @@ def w8a16_prefill_linear_sm120(
     if rc != 0:
         raise RuntimeError(f"w8a16_prefill_gemm_sm120 failed with rc={rc}")
     return out_tensor
+
+
+def w8a16_prefill_gemm_prepped_sm120(
+    x_f16: torch.Tensor,
+    scale_a: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    so_path: Optional[Path] = None,
+) -> torch.Tensor:
+    """Strict-W8A16 SM120 wide GEMM consuming pre-scaled (x_f16, scale_a) from fused norm+prep."""
+    if not (x_f16.is_cuda and scale_a.is_cuda and w_fp8.is_cuda and w_scale.is_cuda):
+        raise ValueError("All inputs must be CUDA tensors")
+    dev = x_f16.device
+    if scale_a.device != dev or w_fp8.device != dev or w_scale.device != dev:
+        raise ValueError("All inputs must reside on the same CUDA device")
+    if x_f16.dtype != torch.float16 or scale_a.dtype != torch.float32:
+        raise ValueError(f"Expected x_f16 float16 and scale_a float32, got {x_f16.dtype}, {scale_a.dtype}")
+    if w_fp8.dtype != torch.float8_e4m3fn or w_scale.dtype != torch.float32:
+        raise ValueError("Expected w_fp8 float8_e4m3fn and w_scale float32")
+    if x_f16.dim() != 2 or w_fp8.dim() != 2 or w_scale.dim() != 1:
+        raise ValueError("Expected 2D x_f16/w_fp8 and 1D w_scale")
+    m, k = int(x_f16.shape[0]), int(x_f16.shape[1])
+    n, wk = int(w_fp8.shape[0]), int(w_fp8.shape[1])
+    if n <= 0:
+        raise ValueError("N must be positive")
+    if wk != k or w_scale.shape[0] != n or scale_a.numel() < m or (k & 63) != 0:
+        raise ValueError(f"Shape mismatch: M={m}, N={n}, K={k}")
+    if not (x_f16.is_contiguous() and scale_a.is_contiguous() and w_fp8.is_contiguous() and w_scale.is_contiguous()):
+        raise ValueError("All inputs must be contiguous")
+    out_tensor = torch.empty((m, n), device=dev, dtype=torch.bfloat16) if out is None else out
+    if m == 0:
+        return out_tensor
+    stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+    _, _, partial = _get_scratch(dev, stream_ptr, m, k)
+    lib = _load_lib(so_path)
+    rc = lib.w8a16_prefill_gemm_sm120(
+        0,
+        w_fp8.data_ptr(),
+        w_scale.data_ptr(),
+        out_tensor.data_ptr(),
+        x_f16.data_ptr(),
+        scale_a.data_ptr(),
+        partial.data_ptr(),
+        _MAX_SPLITK_PARTIAL_ELEMS,
+        m, n, k,
+        stream_ptr,
+    )
+    if rc != 0:
+        raise RuntimeError(f"w8a16_prefill_gemm_sm120(prepped) failed with rc={rc}")
+    return out_tensor

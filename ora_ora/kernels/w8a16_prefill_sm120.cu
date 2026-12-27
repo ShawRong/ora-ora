@@ -65,6 +65,16 @@ __device__ __forceinline__ void mma_bf16_f32(
         : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
+__device__ __forceinline__ void mma_f16_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3
+) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+}
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2(uint16_t e) {
     uint32_t out; asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(out) : "h"(e)); return out;
 }
@@ -425,9 +435,9 @@ w8a16_h16816_gemm_kernel(
 }
 
 // =========================================================================
-// 4. FUSED NARROW-N (N<=128) SPLIT-K BF16 REGISTER-DEQUANT KERNEL (ZERO PREP!)
+// 4. FUSED NARROW-N (N<=128) SPLIT-K BF16/FP16 REGISTER-DEQUANT KERNEL
 // =========================================================================
-template<int BM, int BN, int STAGES>
+template<int BM, int BN, int STAGES, bool IS_FP16 = false>
 __global__ void __launch_bounds__(160, 2)
 w8a16_narrow_bf16_splitk_kernel(
     const __grid_constant__ CUtensorMap tmap_A_bf16,
@@ -505,16 +515,28 @@ w8a16_narrow_bf16_splitk_kernel(
             #pragma unroll
             for (int ni = 0; ni < N_TILES; ++ni) {
                 int off = (b_base0 ^ bx) + ni * 512;
-                fb[ni][0] = cvt_e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t*>(cur_B + off));
-                fb[ni][1] = cvt_e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t*>(cur_B + off + 8));
+                if constexpr (IS_FP16) {
+                    fb[ni][0] = cvt_e4m3x2_to_f16x2(*reinterpret_cast<const uint16_t*>(cur_B + off));
+                    fb[ni][1] = cvt_e4m3x2_to_f16x2(*reinterpret_cast<const uint16_t*>(cur_B + off + 8));
+                } else {
+                    fb[ni][0] = cvt_e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t*>(cur_B + off));
+                    fb[ni][1] = cvt_e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t*>(cur_B + off + 8));
+                }
             }
             #pragma unroll
             for (int mi = 0; mi < M_TILES; ++mi)
                 #pragma unroll
-                for (int ni = 0; ni < N_TILES; ++ni)
-                    mma_bf16_f32(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
-                                 fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], fb[ni][0], fb[ni][1],
-                                 acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
+                for (int ni = 0; ni < N_TILES; ++ni) {
+                    if constexpr (IS_FP16) {
+                        mma_f16_f32(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                    fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], fb[ni][0], fb[ni][1],
+                                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
+                    } else {
+                        mma_bf16_f32(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                     fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], fb[ni][0], fb[ni][1],
+                                     acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
+                    }
+                }
         }
         mbarrier_arrive(empty_mbar_base + stage * 8);
         if (++stage == STAGES) { stage = 0; fp ^= 1u; }
@@ -543,6 +565,7 @@ w8a16_narrow_bf16_splitk_kernel(
 
 __global__ void w8a16_splitk_reduce_bf16_kernel(
     const float* __restrict__ partial,
+    const float* __restrict__ scale_a,
     const float* __restrict__ scale_b,
     __nv_bfloat16* __restrict__ Y,
     int M, int N, int split_k
@@ -552,20 +575,24 @@ __global__ void w8a16_splitk_reduce_bf16_kernel(
     if ((N & 1) == 0) {
         int idx = tid * 2;
         if (idx >= total) return;
-        int c = idx % N;
+        int r = idx / N;
+        int c = idx - r * N;
         float2 sum = make_float2(0.0f, 0.0f);
         for (int s = 0; s < split_k; ++s) {
             float2 v = *reinterpret_cast<const float2*>(partial + (size_t)s * total + idx);
             sum.x += v.x; sum.y += v.y;
         }
+        float sa = (scale_a != nullptr) ? scale_a[r] : 1.0f;
         float2 sb = *reinterpret_cast<const float2*>(scale_b + c);
-        *reinterpret_cast<__nv_bfloat162*>(Y + idx) = __float22bfloat162_rn(make_float2(sum.x * sb.x, sum.y * sb.y));
+        *reinterpret_cast<__nv_bfloat162*>(Y + idx) = __float22bfloat162_rn(make_float2(sum.x * sa * sb.x, sum.y * sa * sb.y));
     } else {
         if (tid >= total) return;
-        int c = tid % N;
+        int r = tid / N;
+        int c = tid - r * N;
         float sum = 0.0f;
         for (int s = 0; s < split_k; ++s) sum += partial[(size_t)s * total + tid];
-        Y[tid] = __float2bfloat16_rn(sum * scale_b[c]);
+        float sa = (scale_a != nullptr) ? scale_a[r] : 1.0f;
+        Y[tid] = __float2bfloat16_rn(sum * sa * scale_b[c]);
     }
 }
 
@@ -606,7 +633,8 @@ static void ensure_attrs() {
     s101(w8a16_h16816_gemm_kernel< 64, 128, 2, 4, 4, 2, true>);
     s101(w8a16_h16816_gemm_kernel< 32, 128, 2, 4, 4, 2, true>);
     s101(w8a16_h16816_gemm_kernel< 32, 128, 2, 4, 4, 2, false>);
-    s101(w8a16_narrow_bf16_splitk_kernel<64, 64, 3>);
+    s101(w8a16_narrow_bf16_splitk_kernel<64, 64, 3, false>);
+    s101(w8a16_narrow_bf16_splitk_kernel<64, 64, 3, true>);
     g_inited = true;
 }
 
@@ -642,7 +670,7 @@ int w8a16_prefill_gemm_sm120(
     if (M <= 0 || N <= 0 || K <= 0 || (K & 63) != 0) return -1;
     ensure_attrs();
 
-    // 1. Narrow-N (N <= 128) fused BF16 Split-K path (ZERO prep kernel, 1x X read, exact FP32 acc!)
+    // 1. Narrow-N (N <= 128) fused BF16 or pre-scaled FP16 Split-K path (exact FP32 acc!)
     if (N <= 128) {
         int max_sk_k = K / 64;
         int want_sk = (M <= 128) ? 16 : 8;
@@ -651,21 +679,30 @@ int w8a16_prefill_gemm_sm120(
         long long mn = (long long)M * (long long)N;
         if (mn > 0 && target_sk > 1 && (long long)target_sk * mn <= (long long)max_partial_elems) {
             CUtensorMap ta, tb;
-            make_tmap_u8(&ta, X_bf16, M, K * 2, 64, 128);
+            const bool is_prepped_f16 = (X_bf16 == nullptr);
+            make_tmap_u8(&ta, is_prepped_f16 ? scratch_x_f16 : X_bf16, M, K * 2, 64, 128);
             make_tmap_u8(&tb, B_fp8,  N, K,     64, 64);
             dim3 grid((M + 63) / 64, (N + 63) / 64, target_sk);
             size_t smem = 3 * (64 * 128 + 64 * 64) + 64;
-            w8a16_narrow_bf16_splitk_kernel<64, 64, 3><<<grid, 160, smem, s>>>(ta, tb, (float*)scratch_partial, M, N, K, target_sk);
+            if (is_prepped_f16) {
+                w8a16_narrow_bf16_splitk_kernel<64, 64, 3, true><<<grid, 160, smem, s>>>(ta, tb, (float*)scratch_partial, M, N, K, target_sk);
+            } else {
+                w8a16_narrow_bf16_splitk_kernel<64, 64, 3, false><<<grid, 160, smem, s>>>(ta, tb, (float*)scratch_partial, M, N, K, target_sk);
+            }
             int work = ((N & 1) == 0) ? (M * N) / 2 : (M * N);
             w8a16_splitk_reduce_bf16_kernel<<<(work + 255) / 256, 256, 0, s>>>(
-                (const float*)scratch_partial, (const float*)scale_b, (__nv_bfloat16*)Y_bf16, M, N, target_sk);
+                (const float*)scratch_partial,
+                is_prepped_f16 ? (const float*)scratch_scale_a : nullptr,
+                (const float*)scale_b, (__nv_bfloat16*)Y_bf16, M, N, target_sk);
             return 0;
         }
         // Fallback for huge M*N exceeding Split-K partial cap: falls through to T2 h16816 (0 partial buffer needed)!
     }
 
-    // 2. Wide projections (or huge-M narrow fallback): Power-of-2 FP16 prep + PDL SM120 h16816!
-    w8a16_prep_fp16_kernel<true><<<M, 128, 0, s>>>((const __nv_bfloat16*)X_bf16, (__half*)scratch_x_f16, (float*)scratch_scale_a, M, K);
+    // 2. Wide projections (or huge-M narrow fallback): Power-of-2 FP16 prep (skippable if pre-prepped) + PDL SM120 h16816!
+    if (X_bf16 != nullptr) {
+        w8a16_prep_fp16_kernel<true><<<M, 128, 0, s>>>((const __nv_bfloat16*)X_bf16, (__half*)scratch_x_f16, (float*)scratch_scale_a, M, K);
+    }
 
     CUtensorMap tb;
     make_tmap_u8(&tb, B_fp8, N, K, 128, 64);
