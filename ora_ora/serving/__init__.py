@@ -18,6 +18,16 @@ from ora_ora.serving.sm120_static_dispatch import (
     Sm120StaticDispatcher,
     is_ora_opt_kernels_enabled,
 )
+from ora_ora.serving.vision_peer import (
+    VisionPeerClient,
+    VisionPeerPaths,
+    VisionPeerResult,
+    VisionPeerServer,
+    VisionPeerShm,
+    VisionPeerSpec,
+    VisionPeerStats,
+    compute_frame_hash64,
+)
 
 __all__ = [
     "DEFAULT_DISPATCH_JSON",
@@ -25,7 +35,15 @@ __all__ = [
     "OverlayStatus",
     "ServingRuntimeReport",
     "Sm120StaticDispatcher",
+    "VisionPeerClient",
+    "VisionPeerPaths",
+    "VisionPeerResult",
+    "VisionPeerServer",
+    "VisionPeerShm",
+    "VisionPeerSpec",
+    "VisionPeerStats",
     "check_overlay",
+    "compute_frame_hash64",
     "inspect_serving_runtime",
     "install_overlay",
     "is_ora_opt_kernels_enabled",
