@@ -1,16 +1,21 @@
-# One DirectActor worker, two resident slots (strict W8A16 slack-interleaved 1+1).
-# Load with DualRoleConfig.from_yaml.
+# One DirectActor worker, two resident slots (strict lossless W8A16 slack-interleaved 1+1).
+# Shares one copy of native policy-nvfp4 weights (64 W4A4 MLPs + 88 strict W8A16 Attn/GDN + BF16 ViT)
+# with an optional attached DFlash2 speculative drafter. Load with DualRoleConfig.from_yaml.
 name: single_gpu_shared_1plus1_nvfp4
 profile: P2_single_gpu_shared
 target_arch: sm_120a
 shared_worker:
   checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
+  # Optional attached DFlash2 drafter (418.3 tok/s Thinker on 1x RTX 5090;
+  # set to ${ORA_MODEL_DIR:-./models}/dflash2-nvfp4 to enable).
+  dflash_checkpoint: null
   mem_fraction_static: 0.65
   actor_context_tokens: 4096
   thinker_context_tokens: 24576
   think_tokens: 128
   opening_think_tokens: 512
   tokens_per_yield: 4
+  # Strict native NVFP4 + W8A16 defaults (zero precision degradation)
   fast_w8a8_prefill: false
   action_top_k: 25
   target_rooted_verify: true
@@ -24,3 +29,4 @@ shared_worker:
   prefill_budget_ms: 25.0
   inject_text_budget_ms: 18.0
   inject_fresh_budget_ms: 55.0
+  dflash_step_budget_ms: 14.0

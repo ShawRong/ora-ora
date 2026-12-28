@@ -435,7 +435,7 @@ class TestV04CoreIntegrations(unittest.TestCase):
         from ora_ora.config import load_deployment_config
         from ora_ora import kernels
 
-        self.assertEqual(__version__, "0.4.0")
+        self.assertEqual(__version__, "0.5.0")
         # All 9 SM120 kernel entry points are exported cleanly from ora_ora.kernels
         for sym in (
             "w4a4_decode_mm_fp4_sm120",

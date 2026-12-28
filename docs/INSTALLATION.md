@@ -11,7 +11,7 @@ From the Ora-Ora checkout, run these commands in an activated Python environment
 python3 -m pip install -e ".[serve]"
 ora-ora doctor
 ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml --dry-run
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml --dry-run
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --dry-run
 ```
 
 The dry run prints a JSON launch plan without loading weights. Compare the role commands,
@@ -64,9 +64,10 @@ Path checks cannot authenticate weights or confirm available GPU memory.
 
 ## Choose a profile and drafter
 
-`ordinary` defaults to lossless W8A16 prefill. For experimental SM120 kernels and W8A8
-prefill, pass `--profile oh-my-gah` to both `doctor` and `serve`. W8A8 can change outputs.
-`--fast-w8a8-prefill` opts into W8A8 for one ordinary launch.
+`ordinary` defaults to lossless W8A16 prefill. `oh-my-gah` enables `DirectActor` and SM120
+kernels while also defaulting to **strict lossless W8A16 prefill** (`ORA_MIXED_PREFILL_W8A8=0`).
+Pass `--fast-w8a8-prefill` (or set `actor.mixed_prefill_w8a8: true` in an `oh-my-gah` YAML)
+to opt into W8A8 prefill; W8A8 can change outputs on OOD layouts.
 
 Both profiles enable target-verified `TemporalRepeat` for action-only Actors. It needs
 no separate learned action drafter. SGLang uses the matching official DFlash2 checkpoint
@@ -78,20 +79,20 @@ To disable Actor speculation, pass `--no-temporal-repeat` to `serve` or set
 To use a learned Actor drafter, select SGLang and pass `--profile oh-my-gah` with
 `--mtp-drafter PATH` pointing to a separate checkpoint.
 
-## Optional Thinker kernels on SM120
+## Optional Thinker kernels on SM120 (Thinker SM120 v2)
 
 Set `sm120_kernels: true` under `thinker` in the deployment YAML or use the environment
-variable below. The launcher enables these hooks only in the Thinker process.
-They default to off pending RTX 5090 acceptance.
+variable below. The launcher enables these hooks only in the Thinker process
+(including `SingleGpuDualRole` when `dflash_checkpoint` is configured).
 
 ```bash
 ORA_THINKER_SM120_KERNELS=1 ora-ora serve --config configs/pair_2gpu_nvfp4.yaml --dry-run
 ```
 
-| Thinker operation | Packaged path | Existing path |
+| Thinker operation | Packaged path (`v0.5.0`) | Existing path |
 |---|---|---|
-| Row-wise FP8 projections | W8A16 decode for 1–8 rows, prefill for 16 or more (including DFlash2 verification) | 9–15 rows, bias, or explicit W8A8 mode |
-| NVFP4 MLP | W4A4 decode for 1–8 rows, prefill for 64 or more | 9–63 rows or incompatible packed layouts |
+| Row-wise FP8 projections | `W8A16` decode for `1–8` rows (and split decode for `9–16` rows with `N<=256`); `W8A16` prefill for `M>=512` and `N>=8192` | Intermediate shapes, bias, or explicit W8A8 mode |
+| NVFP4 MLP & DFlash2 drafter `PackedLinear` | Bit-exact `W4A4` decode (`M=1..16`, including `M=9..16` dual-MMA weight-reuse for DFlash2 verify), `W4A4` prefill (`M>=64`) | `17–63` rows or incompatible packed layouts |
 | Vision | `bf16_v1` for the unsharded 27-block encoder | FP8 vision, unsupported grids, or an outer CUDA graph capture |
 
 Unsupported inputs and cold graph captures use the original SGLang call.
@@ -105,22 +106,22 @@ provider via `ORA_DUAL_ROW_FP4_APPLY_MODULE=package.module:callable`. It receive
 scaling and quantization. Return `None` without modifying inputs to use the
 original linear method. `ORA_DUAL_ROW_FP4_MODULE` retains its packed GEMM signature.
 
-## DirectActor preview
+## DirectActor serving
 
-The [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) and the
-[two-GPU preview](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml) both select DirectActor by default
-(pass `--actor-runner sglang` to use the SGLang Actor instead). On either topology, DirectActor requires
-`--profile oh-my-gah`, NVFP4 and one action-only client. Add `--no-fast-w8a8-prefill` for W8A16 prefill.
-Other preview kernels stay enabled.
+The [single-GPU Actor config](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) and the
+[two-GPU flagship config](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml) both select `DirectActor` by default
+(pass `--actor-runner sglang` to use the SGLang Actor instead). On either topology, `DirectActor` requires
+`--profile oh-my-gah`, NVFP4 and one action-only client. Both default to strict lossless W8A16 prefill
+(`mixed_prefill_w8a8: false`).
 
 ```bash
 ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml --dry-run
 ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml --dry-run
 ```
 
-### Optional DirectActor experiments
+### DirectActor opt-in extensions (`VisionPeer`, `target_rooted_verify`, host timings)
 
-These experiments are off by default. Use the two-GPU preview with matching vision weights
+These extensions are off by default. Use the two-GPU config with matching vision weights
 for camera sharing. If the overlay predates this feature, reinstall it from the saved backups
 with `ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --force` before starting either role.
 
@@ -140,14 +141,15 @@ Check `vision_peer_offloads` and `vision_peer_fallbacks` for outcomes. The latte
 `vision_peer_busy_skips`. Index `verify_accept_hist` by the accepted prefix length, including zero.
 `rooted_verify_hits` counts verified turns whose first token changed.
 
-### Replans and action sampling
+### Replans, sampling, and adaptive speed
 
 Use `ORA_PREFIX_INVARIANT_GRAPH=1` or `actor.prefix_invariant_graph: true` to reuse a
 captured action graph across plan injections. This requires full SM120 attention coverage,
 the same stream and image token count, and space for the observation plus seven rows.
-Check that `prefix_invariant_reuses` rises while `fixed_graph_captures` stays steady.
+Check that `prefix_invariant_reuses` rises while `fixed_graph_captures` stays steady
+(live-verified in v0.5.0: `1` capture, `236` reuses across 36 episodes).
 An incompatible graph is discarded. If the next turn cannot fit, the static context
-limit still applies. This option awaits live GPU acceptance.
+limit still applies.
 
 Set `--action-top-k 25`, `ORA_ACTION_TOP_K=25`, or `actor.action_top_k: 25` to limit
 positive-temperature sampling after repeat suppression. The CLI takes precedence over
@@ -175,6 +177,10 @@ Either threshold can request a plan when the native signal is quiet. Dispatch an
 acceptance of a late plan restart the counters. An outstanding or deferred plan
 blocks another request until polling resolves it.
 
+For opt-in closed-loop chunk playback speed modulation with joint jerk metrics, pass an
+[`AdaptiveSpeedConfig`](../ora_ora/coordinator/adaptive_speed.py) to
+[`AdaptiveSpeedController`](../ora_ora/coordinator/adaptive_speed.py) in your client loop.
+
 ## State transfer and deployment options
 
 Live DirectActor pairs and fleets require `pinned_shm`. SGLang pairs support
@@ -187,10 +193,13 @@ The experimental [co-located pair](../configs/pair_1gpu_colocated_nvfp4.yaml) al
 This two-process configuration ran out of memory on a 32 GB RTX 5090.
 Use the shared-weight worker on that card when you need both roles.
 
-- **One GPU, shared weights.** Inspect the [shared plan](../configs/single_gpu_shared_1plus1_nvfp4.yaml)
+- **One GPU, shared weights (+ optional DFlash2).** Inspect the [shared plan](../configs/single_gpu_shared_1plus1_nvfp4.yaml)
   with `--profile oh-my-gah --dry-run`. The CLI only prints the plan. Apply its `env` before
   starting Python. In your control loop, load `DualRoleConfig.from_yaml(path)` and pass it to
-  [`SingleGpuDualRole`](../ora_ora/serving/single_gpu_dual_role.py). This worker requires W8A8.
+  [`SingleGpuDualRole`](../ora_ora/serving/single_gpu_dual_role.py). It defaults to strict
+  lossless `W8A16` (`fast_w8a8_prefill: false`) and supports optional `dflash_checkpoint`
+  (e.g. `${ORA_MODEL_DIR:-./models}/dflash2-nvfp4`) + `dflash_step_budget_ms` (`14.0` ms) to
+  attach SGLang `DFlashWorkerV2` directly onto the shared worker (`418.3 tok/s` Thinker).
 - **One GPU, single role or unified serving.** The [Actor-only](../configs/single_gpu_actor_nvfp4.yaml)
   and [unified](../configs/single_gpu_full_nvfp4.yaml) configurations disable the GDN bridge.
   Unified planning and action generation use standard DFlash2 with TemporalRepeat disabled.

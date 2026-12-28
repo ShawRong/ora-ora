@@ -74,23 +74,23 @@
 
   <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
     <rect x="96" y="156" width="476" height="52" rx="10" fill="#1E1B4B" fill-opacity="0.85" stroke="#6366F1" stroke-opacity="0.55" stroke-width="1.5"/>
-    <text x="116" y="177" font-size="11" font-weight="700" letter-spacing="1.1" fill="#A5B4FC">OFFICIAL TRT-LLM NVFP4 (1-GPU UNIFIED · SAME RTX 5090)</text>
-    <text x="116" y="198" font-size="15.5" font-weight="800" fill="#F87171">97.49 ms P50 (10.3 Hz) · 886 ms Think Stall · 26/30 SR</text>
+    <text x="116" y="177" font-size="11" font-weight="700" letter-spacing="1.1" fill="#A5B4FC">OFFICIAL TRT-LLM NVFP4 (2.0× REALTIME · RTX 5090)</text>
+    <text x="116" y="198" font-size="15.5" font-weight="800" fill="#F87171">103.3 ms P50 (32.7 Hz) · 962–1,227 ms Stall · 11/12 SR</text>
 
     <polygon points="586,174 612,174 606,164 624,182 606,200 612,190 586,190" fill="#FDE047" filter="url(#glow)"/>
 
     <rect x="636" y="156" width="468" height="52" rx="10" fill="#0F172A" fill-opacity="0.92" stroke="#38BDF8" stroke-width="1.8"/>
-    <text x="656" y="177" font-size="11" font-weight="700" letter-spacing="1.1" fill="#7DD3FC">ORA-ORA v0.4.0 · 9-KERNEL DIRECTACTOR (STRICT W8A16)</text>
-    <text x="656" y="198" font-size="15.5" font-weight="800" fill="#4ADE80">49.71 ms Paced (20.1 Hz) · 0.0 ms Stall · 26/30 SR</text>
+    <text x="656" y="177" font-size="11" font-weight="700" letter-spacing="1.1" fill="#7DD3FC">ORA-ORA v0.5.0 · 2-GPU 1+1 (STRICT NATIVE NVFP4)</text>
+    <text x="656" y="198" font-size="15.5" font-weight="800" fill="#4ADE80">49.64 ms P50 (42.5 Hz) · 0.0 ms Stall · 12/12 (100%)</text>
   </g>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
     <rect x="148" y="232" width="438" height="54" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
-    <text x="168" y="254" font-size="13.5" font-weight="800" fill="#38BDF8">Flagship Strict W8A16 (Default)</text>
-    <text x="168" y="274" font-size="12" fill="#CBD5E1">9 SM120 Kernels · 49.71 ms Paced · 26/30 SR (1.80×–1.92×)</text>
+    <text x="168" y="254" font-size="13.5" font-weight="800" fill="#38BDF8">2-GPU Full-Blood v0.5.0 (Strict NVFP4)</text>
+    <text x="168" y="274" font-size="12" fill="#CBD5E1">1.5× &amp; 2.0× 12/12 SR · 5.7–9.7× Fewer Underflows</text>
 
     <rect x="604" y="232" width="448" height="54" rx="12" fill="url(#omgPill)" stroke="#FDE047" stroke-width="1.8"/>
-    <text x="624" y="254" font-size="13.5" font-weight="900" fill="#FEF08A">--fast-w8a8-prefill (Opt-In W8A8) ⚡</text>
-    <text x="624" y="274" font-size="12" fill="#FFF7ED">44.82 ms Paced (22.3 Hz) · 49.08 ms B2B · 0.0 ms Stall</text>
+    <text x="624" y="254" font-size="13.5" font-weight="900" fill="#FEF08A">1-GPU Shared + DFlash2 (Single RTX 5090) ⚡</text>
+    <text x="624" y="274" font-size="12" fill="#FFF7ED">418.3 tok/s (4.18×) · 16.11 GiB Peak · 1.5× 9/12 SR</text>
   </g>
 </svg>
