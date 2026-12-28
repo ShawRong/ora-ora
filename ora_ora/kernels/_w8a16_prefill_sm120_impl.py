@@ -106,6 +106,15 @@ def preallocate_buffers(max_m: int = 1280, k: int = 4096, device: Optional[torch
     _load_lib()
 
 
+# Look up the current stream's scratch without allocating during capture.
+def graph_buffers(device: torch.device, m: int, k: int) -> tuple | None:
+    stream = int(torch.cuda.current_stream(device).cuda_stream)
+    entry = _SCRATCH.get((device.index, stream))
+    if entry is None or entry[3] < m or entry[4] < k:
+        return None
+    return entry
+
+
 def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
     if a.numel() == 0 or b.numel() == 0:
         return False

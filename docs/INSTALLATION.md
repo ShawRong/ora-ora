@@ -78,6 +78,33 @@ To disable Actor speculation, pass `--no-temporal-repeat` to `serve` or set
 To use a learned Actor drafter, select SGLang and pass `--profile oh-my-gah` with
 `--mtp-drafter PATH` pointing to a separate checkpoint.
 
+## Optional Thinker kernels on SM120
+
+Set `sm120_kernels: true` under `thinker` in the deployment YAML or use the environment
+variable below. The launcher enables these hooks only in the Thinker process.
+They default to off pending RTX 5090 acceptance.
+
+```bash
+ORA_THINKER_SM120_KERNELS=1 ora-ora serve --config configs/pair_2gpu_nvfp4.yaml --dry-run
+```
+
+| Thinker operation | Packaged path | Existing path |
+|---|---|---|
+| Row-wise FP8 projections | W8A16 decode for 1–8 rows, prefill for 16 or more (including DFlash2 verification) | 9–15 rows, bias, or explicit W8A8 mode |
+| NVFP4 MLP | W4A4 decode for 1–8 rows, prefill for 64 or more | 9–63 rows or incompatible packed layouts |
+| Vision | `bf16_v1` for the unsharded 27-block encoder | FP8 vision, unsupported grids, or an outer CUDA graph capture |
+
+Unsupported inputs and cold graph captures use the original SGLang call.
+In the model worker, `ora_ora.serving.thinker_sm120.get_thinker_sm120_stats()`
+reports per-kernel hits, fallbacks and errors. It counts Python calls during
+warmup and capture. CUDA graph replays bypass Python.
+
+The separate `ORA_THINKER_DUAL_ROW_FP4=1` adapter accepts a pre-quantization
+provider via `ORA_DUAL_ROW_FP4_APPLY_MODULE=package.module:callable`. It receives
+`(layer, x)` with the original BF16 activations and must handle the layer's AWQ
+scaling and quantization. Return `None` without modifying inputs to use the
+original linear method. `ORA_DUAL_ROW_FP4_MODULE` retains its packed GEMM signature.
+
 ## DirectActor preview
 
 The [single-GPU preview](../configs/single_gpu_actor_oh_my_gah_nvfp4.yaml) and the

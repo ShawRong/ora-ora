@@ -23,6 +23,10 @@ def preallocate_buffers(max_m: int = 1280, k: int = 4096, device: Any = None) ->
     _get_impl().preallocate_buffers(max_m=max_m, k=k, device=device)
 
 
+def graph_buffers(device: Any, m: int, k: int) -> tuple | None:
+    return None if _IMPL is None else _IMPL.graph_buffers(device, m, k)
+
+
 def w8a16_prefill_linear_sm120(
     x: Any,
     w_fp8: Any,

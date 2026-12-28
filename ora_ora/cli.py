@@ -104,6 +104,8 @@ def _merge_role_env(role_env: dict[str, str]) -> dict[str, str]:
     env.pop("DFLASH_SHORT_BLOCK", None)
     env.pop("DFLASH_ACTION_SKIP", None)
     env.pop("MIXED_DRAFT_CALIBRATION", None)
+    # The launch plan resolves the shell opt-in for the Thinker only.
+    env.pop("ORA_THINKER_SM120_KERNELS", None)
     # Only the resolved DirectActor pair may inherit the peer endpoint and role.
     for key in ("ORA_VISION_PEER_SOCKET", "ORA_VISION_PEER_DEADLINE_MS", "ORA_VISION_PEER_SERVER",
                 "ORA_VISION_PEER_LAYOUT", "ORA_TARGET_ROOTED_VERIFY", "ORA_HOST_TIMING_BREAKDOWN",

@@ -118,6 +118,7 @@ _ALLOWED_THINKER_KEYS = {
     "vision_graph",
     "opt_kernels",
     "dual_row_fp4",
+    "sm120_kernels",
 }
 _ALLOWED_MTP_KEYS = {"enabled", "checkpoint", "short_block_size"}
 _ALLOWED_GDN_KEYS = {"transport", "ring_slots", "gdn_mode", "export_mode", "verify_checksum"}
@@ -320,6 +321,7 @@ class ThinkerRoleConfig:
     fp8_dual_pass: bool = True
     max_text_tokens: int | None = None
     dual_row_fp4: bool = False
+    sm120_kernels: bool = False
 
 
 ThinkerConfig = ThinkerRoleConfig
@@ -466,8 +468,9 @@ class DeploymentConfig:
             raise ValueError(f"Invalid actor.precision={self.actor.precision!r}")
         if self.thinker.precision not in VALID_PRECISIONS:
             raise ValueError(f"Invalid thinker.precision={self.thinker.precision!r}")
-        if not isinstance(self.thinker.dual_row_fp4, bool):
-            raise ValueError("thinker.dual_row_fp4 must be a boolean")
+        for name in ("dual_row_fp4", "sm120_kernels"):
+            if not isinstance(getattr(self.thinker, name), bool):
+                raise ValueError(f"thinker.{name} must be a boolean")
         if self.gdn_bridge.transport not in VALID_TRANSPORTS:
             raise ValueError(f"Invalid gdn_bridge.transport={self.gdn_bridge.transport!r}")
         if self.gdn_bridge.gdn_mode not in ("correct", "off"):
@@ -812,6 +815,8 @@ class DeploymentConfig:
             }
             if self.target_arch == "sm_120a":
                 thinker_env["OMNI_ATTENTION_BACKEND"] = "flashinfer"
+            if self.thinker.sm120_kernels or os.environ.get("ORA_THINKER_SM120_KERNELS") == "1":
+                thinker_env["ORA_THINKER_SM120_KERNELS"] = "1"
             if cross_gpu_gdn:
                 thinker_env["ORA_GDN_TRANSPORT"] = self.gdn_bridge.transport
                 thinker_env["ORA_GDN_EXPORT_MODE"] = self.gdn_bridge.export_mode
@@ -981,6 +986,7 @@ def load_deployment_config(
     thinker_cfg = ThinkerRoleConfig(
         max_text_tokens=thk_d.get("max_text_tokens"),
         dual_row_fp4=thk_d.get("dual_row_fp4", False),
+        sm120_kernels=thk_d.get("sm120_kernels", False),
         **{flag: thk_d.get(flag, _PREVIEW_DEFAULTS[flag]) for flag in PREVIEW_KERNELS},
         enabled=bool(thk_d.get("enabled", True)),
         gpu_id=int(thk_d.get("gpu_id", 1)),

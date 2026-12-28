@@ -903,8 +903,14 @@ def _patch_dflash_serving_patches_module(module: Any) -> None:
 
 
 def _patch_ora_sglang_mixed_models(module: Any) -> None:
-    """Wire SM120 Split-K W8A16 decode + profile-controlled W8A8 prefill into `ora_sglang_mixed.models.TargetRowMethod`."""
     if getattr(module, "_ora_ora_mixed_patched", False):
+        return
+    if os.environ.get("ORA_THINKER_SM120_KERNELS") == "1" and not _env_flag("ORA_MIXED_PREFILL_W8A8"):
+        from ora_ora.serving.thinker_sm120 import install_target_row
+
+        # Strict misses must go directly to row_gemm, including in the preview profile.
+        if install_target_row(module):
+            module._ora_ora_mixed_patched = True
         return
     if not _env_flag("ORA_OPT_KERNELS"):
         return
@@ -991,6 +997,7 @@ def _patch_dual_row_fp4(module: Any) -> None:
 
 
 def _install_opt_kernel_hooks() -> None:
+    thinker_sm120 = os.environ.get("ORA_THINKER_SM120_KERNELS") == "1"
     if _env_flag("ORA_VISION_GRAPH_FA4"):
         def _install_vision_fa4(module: Any) -> None:
             from ora_ora.serving.vision_graph_sm120 import install_vision_tail_fa4
@@ -1059,7 +1066,8 @@ def _install_opt_kernel_hooks() -> None:
 
         register_post_import_patch("sglang.srt.layers.quantization.fp8_utils", _install_fp8)
         register_post_import_patch("sglang.srt.layers.quantization.fp8", _install_fp8)
-        register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", _install_fp4)
+        if not thinker_sm120:
+            register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", _install_fp4)
         register_post_import_patch(
             "sglang.srt.model_executor.runner.decode_cuda_graph_runner",
             _wrap_runner("DecodeCudaGraphRunner"),
@@ -1068,6 +1076,14 @@ def _install_opt_kernel_hooks() -> None:
             "sglang.srt.model_executor.runner.prefill_cuda_graph_runner",
             _wrap_runner("PrefillCudaGraphRunner"),
         )
+
+    if thinker_sm120:
+        import ora_ora.serving.thinker_sm120 as strict
+
+        register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", strict.install_fp4)
+        if not _env_flag("ORA_VIT_FP8"):
+            register_post_import_patch("sglang.srt.models.qwen3_vl", strict.install_vision)
+    if thinker_sm120 or _env_flag("ORA_OPT_KERNELS"):
         register_post_import_patch("ora_sglang_mixed.models", _patch_ora_sglang_mixed_models)
 
     # Wrap the existing FP4 dispatch so decode and provider misses retain its behavior.

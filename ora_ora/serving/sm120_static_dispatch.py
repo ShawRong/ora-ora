@@ -463,12 +463,12 @@ class DualRowFP4DispatchConfig:
         )
 
 
-def _load_dual_row_fp4_provider(module: Any, spec: str) -> Callable[..., Any] | None:
+def _load_dual_row_fp4_provider(module: Any, spec: str, default: str) -> Callable[..., Any] | None:
     if not spec:
-        return getattr(module, "dual_row_fp4_gemm", None)
+        return getattr(module, default, None)
     name, _, attr = spec.partition(":")
     if not attr.isidentifier() or not all(part.isidentifier() for part in name.split(".")):
-        raise ValueError("Expected a module:callable for ORA_DUAL_ROW_FP4_MODULE")
+        raise ValueError("Expected a module:callable for dual-row FP4")
     return getattr(import_module(name), attr)
 
 
@@ -486,37 +486,51 @@ def get_dual_row_fp4_stats(modelopt_quant_module: Any) -> dict[str, int | bool]:
     return getattr(modelopt_quant_module, "_ora_dual_row_fp4_stats", _DUAL_ROW_FP4_DEFAULT_STATS).copy()
 
 
-# The provider receives the original fp4_gemm call, including packed weights and scales.
-# It must leave the operands untouched and return None for unsupported layouts.
+# Packed providers receive the original GEMM arguments. Apply providers receive
+# (layer, x) before AWQ scaling and quantization, and own both steps on a hit.
 def install_dual_row_fp4_thinker_hook(
     modelopt_quant_module: Any,
     *,
     provider_fn: Callable[..., Any] | None = None,
+    apply_provider_fn: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
     src = os.environ if env is None else env
     if src.get("ORA_THINKER_DUAL_ROW_FP4") != "1":
         return False
+    installed = getattr(modelopt_quant_module, "_ora_dual_row_fp4_hooks", ())
+    if installed:
+        return all(getattr(owner, name, None) is hook for owner, name, hook in installed)
     orig_fp4_gemm = getattr(modelopt_quant_module, "fp4_gemm", None)
-    if not callable(orig_fp4_gemm):
+    cls = getattr(modelopt_quant_module, "ModelOptFp4LinearMethod", None)
+    orig_apply = getattr(cls, "apply", None)
+    if not callable(orig_fp4_gemm) and not callable(orig_apply):
         return False
-    installed = getattr(modelopt_quant_module, "_ora_dual_row_fp4_hook", None)
-    if installed is not None:
-        return orig_fp4_gemm is installed
 
     try:
         config = DualRowFP4DispatchConfig.from_env(src)
-        if provider_fn is None:
+        if provider_fn is None and callable(orig_fp4_gemm):
             spec = src.get("ORA_DUAL_ROW_FP4_MODULE", "").strip()
-            provider_fn = _load_dual_row_fp4_provider(modelopt_quant_module, spec)
+            provider_fn = _load_dual_row_fp4_provider(modelopt_quant_module, spec, "dual_row_fp4_gemm")
+        if apply_provider_fn is None and callable(orig_apply):
+            spec = src.get("ORA_DUAL_ROW_FP4_APPLY_MODULE", "").strip()
+            apply_provider_fn = _load_dual_row_fp4_provider(modelopt_quant_module, spec, "dual_row_fp4_apply")
     except Exception as exc:
         logger.warning("Skipping dual-row residual FP4 dispatch (%s)", type(exc).__name__)
         return False
-    if not callable(provider_fn):
-        return False
-
     stats = _DUAL_ROW_FP4_DEFAULT_STATS.copy()
     stats["active"] = True
+
+    def try_provider(provider, m, *args, **kwargs):
+        try:
+            result = provider(*args, **kwargs)
+        except Exception:
+            stats["provider_errors"] += 1
+            return None
+        if result is not None:
+            stats["hits"] += 1
+            stats["prefill_hits" if m > _MID_BATCH_MAX_M else "mid_batch_hits"] += 1
+        return result
 
     @wraps(orig_fp4_gemm)
     def _dual_row_fp4_gemm(*args, **kwargs):
@@ -530,30 +544,60 @@ def install_dual_row_fp4_thinker_hook(
         except (AttributeError, TypeError, ValueError):
             eligible = False
         if eligible:
-            try:
-                result = provider_fn(*args, **kwargs)
-            except Exception:
-                stats["provider_errors"] += 1
-                result = None
+            result = try_provider(provider_fn, m, *args, **kwargs)
             if result is not None:
-                stats["hits"] += 1
-                stats["prefill_hits" if m > _MID_BATCH_MAX_M else "mid_batch_hits"] += 1
                 return result
         stats["fallbacks"] += 1
         return orig_fp4_gemm(*args, **kwargs)
 
+    def try_apply(self, layer, x, bias=None):
+        import torch
+
+        if (bias is not None or getattr(self, "quant_mode", "w4a4") != "w4a4"
+                or x.dtype != torch.bfloat16 or layer.weight.dtype != torch.uint8):
+            return None
+        m, k = x.shape
+        n, packed_k = layer.weight.shape
+        if (k != packed_k * 2 or getattr(layer, "weights_padding_cols", 0)
+                or getattr(layer, "output_size_per_partition", n) != n or not config.eligible(m, n, k)):
+            return None
+        return try_provider(apply_provider_fn, m, layer, x)
+
+    @wraps(orig_apply)
+    def _dual_row_apply(self, *args, **kwargs):
+        try:
+            result = try_apply(self, *args, **kwargs)
+        except (AttributeError, ImportError, TypeError, ValueError):
+            result = None
+        if result is not None:
+            return result
+        stats["fallbacks"] += 1
+        return orig_apply(self, *args, **kwargs)
+
+    hooks = []
+    if callable(orig_fp4_gemm) and callable(provider_fn):
+        hooks.append((modelopt_quant_module, "fp4_gemm", _dual_row_fp4_gemm))
+        modelopt_quant_module._ora_dual_row_fp4_hook = _dual_row_fp4_gemm
+    if callable(orig_apply) and callable(apply_provider_fn):
+        hooks.append((cls, "apply", _dual_row_apply))
+    if not hooks:
+        return False
+    for owner, name, hook in hooks:
+        setattr(owner, name, hook)
     modelopt_quant_module._ora_dual_row_fp4_stats = stats
-    modelopt_quant_module._ora_dual_row_fp4_hook = _dual_row_fp4_gemm
-    modelopt_quant_module.fp4_gemm = _dual_row_fp4_gemm
+    modelopt_quant_module._ora_dual_row_fp4_hooks = hooks
     return True
 
 
 def uninstall_dual_row_fp4_thinker_hook(modelopt_quant_module: Any) -> bool:
-    hook = getattr(modelopt_quant_module, "_ora_dual_row_fp4_hook", None)
-    if hook is None or getattr(modelopt_quant_module, "fp4_gemm", None) is not hook:
+    hooks = getattr(modelopt_quant_module, "_ora_dual_row_fp4_hooks", ())
+    if not hooks or any(getattr(owner, name, None) is not hook for owner, name, hook in hooks):
         return False
-    modelopt_quant_module.fp4_gemm = hook.__wrapped__
-    del modelopt_quant_module._ora_dual_row_fp4_hook
+    for owner, name, hook in hooks:
+        setattr(owner, name, hook.__wrapped__)
+    if hasattr(modelopt_quant_module, "_ora_dual_row_fp4_hook"):
+        del modelopt_quant_module._ora_dual_row_fp4_hook
+    del modelopt_quant_module._ora_dual_row_fp4_hooks
     modelopt_quant_module._ora_dual_row_fp4_stats["active"] = False
     return True
 
