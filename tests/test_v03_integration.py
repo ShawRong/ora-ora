@@ -44,8 +44,9 @@ class TestDeploymentPlans(unittest.TestCase):
     def test_no_implicit_preview_or_two_process_fallback(self):
         with self.assertRaisesRegex(ValueError, "oh-my-gah"):
             self.plan(SHARED)
-        with self.assertRaisesRegex(ValueError, "W8A8"):
-            self.plan(SHARED, "oh-my-gah", "--no-fast-w8a8-prefill")
+        strict_plan = self.plan(SHARED, "oh-my-gah", "--no-fast-w8a8-prefill")
+        self.assertFalse(strict_plan["shared_worker"]["fast_w8a8_prefill"])
+        self.assertEqual(strict_plan["env"]["ORA_MIXED_PREFILL_W8A8"], "0")
         with self.assertRaisesRegex(ValueError, "no separate server overrides"):
             self.plan(SHARED, "oh-my-gah", "--no-temporal-repeat")
         with redirect_stderr(StringIO()), patch.object(cli.subprocess, "Popen") as launch:

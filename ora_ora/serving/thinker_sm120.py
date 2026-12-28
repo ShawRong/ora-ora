@@ -21,7 +21,8 @@ def get_thinker_sm120_stats(module: Any = None) -> dict[str, int]:
     if module is not None:
         return getattr(module, "_ora_thinker_sm120_stats", _COUNTERS).copy()
     totals = _COUNTERS.copy()
-    for name in ("ora_sglang_mixed.models", "sglang.srt.layers.quantization.modelopt_quant",
+    for name in ("ora_sglang_mixed.models", "ora_sglang_mixed.nvfp4",
+                 "sglang.srt.layers.quantization.modelopt_quant",
                  "sglang.srt.models.qwen3_vl"):
         for key, value in getattr(sys.modules.get(name), "_ora_thinker_sm120_stats", {}).items():
             totals[key] += value
@@ -80,8 +81,8 @@ def install_target_row(module: Any) -> bool:
                 or not w.is_contiguous() or not scale.is_contiguous()):
             return None
         m = x.numel() // k
-        decode = 1 <= m <= 8
-        if not decode and (m < 16 or x.ndim > 3 or k % 64 or not x.is_contiguous()
+        decode = (1 <= m <= 8) or (9 <= m <= 16 and n <= 256)
+        if not decode and (m < 512 or n < 8192 or x.ndim > 3 or k % 64 or not x.is_contiguous()
                            or x.data_ptr() % 16 or w.data_ptr() % 16 or scale.data_ptr() % 8):
             return None
         # SGLang runs the same forward eagerly before graph capture.
@@ -103,7 +104,15 @@ def install_target_row(module: Any) -> bool:
         if decode:
             from ora_ora.kernels.w8a16_decode_sm120 import w8a16_decode_sm120
 
-            out = w8a16_decode_sm120(x, w, scale.view(-1))
+            if m <= 8:
+                out = w8a16_decode_sm120(x, w, scale.view(-1))
+            else:
+                x2d = x.reshape(m, k)
+                s1d = scale.view(-1)
+                out = torch.cat(
+                    (w8a16_decode_sm120(x2d[:8], w, s1d), w8a16_decode_sm120(x2d[8:], w, s1d)),
+                    dim=0,
+                ).reshape(*x.shape[:-1], n)
         else:
             from ora_ora.kernels.w8a16_prefill_sm120 import w8a16_prefill_linear_sm120
 
@@ -169,6 +178,51 @@ def install_fp4(module: Any) -> bool:
         return ("w4a4_decode_hits" if decode else "w4a4_prefill_hits"), out
 
     return _install(module, module, "fp4_gemm", fp4_gemm)
+
+
+def install_draft_fp4(module: Any) -> bool:
+    """Route DFlash2 drafter PackedLinear (M=1..16) to bit-exact SM120 W4A4 decode GEMM."""
+    cls = getattr(module, "PackedLinear", None)
+    fp4_quantize = getattr(module, "fp4_quantize", None)
+    if cls is None or not callable(fp4_quantize):
+        return False
+    warmed = set()
+
+    def forward(self, features):
+        import torch
+
+        if features.dtype != torch.bfloat16 or features.ndim < 2 or not _sm120(torch, features):
+            return None
+        n, packed_k = int(self.packed.shape[0]), int(self.packed.shape[1])
+        k = packed_k * 2
+        if int(features.shape[-1]) != k:
+            return None
+        m = features.numel() // k
+        if not (1 <= m <= 16) or n % 128 or k % (64 if m == 1 else 256):
+            return None
+        if (self.packed.dtype != torch.uint8 or self.weight_scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+                or self.alpha.dtype != torch.float32 or self.alpha.numel() != 1
+                or not self.packed.is_contiguous() or not self.weight_scales.is_contiguous()
+                or not self.alpha.is_contiguous()
+                or self.packed.device != features.device or self.weight_scales.device != features.device
+                or self.alpha.device != features.device):
+            return None
+
+        key = (features.device, m, n, k)
+        if torch.cuda.is_current_stream_capturing() and key not in warmed:
+            return None
+        rows = features.reshape(m, k).contiguous()
+        activations, scales = fp4_quantize(rows, self.input_quant, sf_vec_size=16, is_sf_swizzled_layout=True)
+        from ora_ora.kernels.w4a4_decode_sm120 import w4a4_decode_mm_fp4_sm120
+
+        out = w4a4_decode_mm_fp4_sm120(
+            activations, self.packed, scales, self.weight_scales, self.alpha, b_is_transposed=False
+        )
+        if out is not None:
+            warmed.add(key)
+        return "w4a4_decode_hits", out.reshape(*features.shape[:-1], n)
+
+    return _install(module, cls, "forward", forward)
 
 
 def _vision_weights_ok(model, activations) -> bool:

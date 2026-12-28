@@ -254,7 +254,7 @@ __global__ void w4a4_decode_v6_kwarps_sm120_kernel(
     __nv_bfloat16* __restrict__ out,
     int M, int N, int K
 ) {
-    union SmemUnion {
+    union alignas(16) SmemUnion {
         uint32_t w[K_WARPS][16][32];
         float    red[K_WARPS][32][4];
     };
@@ -360,8 +360,10 @@ __global__ void w4a4_decode_v6_kwarps_sm120_kernel(
             mma_nvfp4_m16n8k64(a0, a1, a2, a3, b0_3, b1_3, cur_sb3, sa3, c0, c1, c2, c3);
             __syncwarp();
 
-            cur_w0 = nxt_w0; cur_w1 = nxt_w1; cur_w2 = nxt_w2; cur_w3 = nxt_w3;
-            cur_sb0 = nxt_sb0; cur_sb1 = nxt_sb1; cur_sb2 = nxt_sb2; cur_sb3 = nxt_sb3;
+            if (bk + 1 < bk_end) {
+                cur_w0 = nxt_w0; cur_w1 = nxt_w1; cur_w2 = nxt_w2; cur_w3 = nxt_w3;
+                cur_sb0 = nxt_sb0; cur_sb1 = nxt_sb1; cur_sb2 = nxt_sb2; cur_sb3 = nxt_sb3;
+            }
         }
     }
 
@@ -435,7 +437,7 @@ __global__ void w4a4_decode_v6_kwarps_m16_sm120_kernel(
     __nv_bfloat16* __restrict__ out,
     int M, int N, int K
 ) {
-    union SmemUnion {
+    union alignas(16) SmemUnion {
         uint32_t w[K_WARPS][16][32];
         float    red[K_WARPS][32][8];
     };
@@ -564,8 +566,10 @@ __global__ void w4a4_decode_v6_kwarps_m16_sm120_kernel(
             mma_nvfp4_m16n8k64(a0, a1, a2, a3, h0_3, h1_3, cur_sb3, sah3, d0, d1, d2, d3);
             __syncwarp();
 
-            cur_w0 = nxt_w0; cur_w1 = nxt_w1; cur_w2 = nxt_w2; cur_w3 = nxt_w3;
-            cur_sb0 = nxt_sb0; cur_sb1 = nxt_sb1; cur_sb2 = nxt_sb2; cur_sb3 = nxt_sb3;
+            if (bk + 1 < bk_end) {
+                cur_w0 = nxt_w0; cur_w1 = nxt_w1; cur_w2 = nxt_w2; cur_w3 = nxt_w3;
+                cur_sb0 = nxt_sb0; cur_sb1 = nxt_sb1; cur_sb2 = nxt_sb2; cur_sb3 = nxt_sb3;
+            }
         }
     }
 

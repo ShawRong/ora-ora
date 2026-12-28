@@ -258,7 +258,10 @@ class _Actor(DirectActorRunner):
             image_grid_thw=None,
             video=None,
         )
-        out = self._extend(prepared, ids, positions, reserve=0)
+        next_obs_reserve = 944
+        if self.resident_tokens + ids.numel() + next_obs_reserve > self.config.max_context_tokens:
+            raise ValueError("Reasoning injection exceeds Actor KV window")
+        out = self._extend(prepared, ids, positions, reserve=next_obs_reserve)
         self.resident_tokens += ids.numel()
         self.physical_tokens += ids.numel()
         self.next_position = int(positions.max()) + 1
@@ -548,12 +551,16 @@ class SingleGpuDualRole:
     ) -> tuple[Plan, dict[str, Any] | None]:
         """Generate an opening reasoning plan on Thinker and optionally prefill Actor."""
         limit = self.config.opening_think_tokens if max_tokens is None else int(max_tokens)
-        self.start_replan(jpegs, state, prompt=prompt, fixed_length=False, max_tokens=limit)
-        plan: Plan | None = None
-        while plan is None:
-            plan = self.advance_thinker(max_tokens=limit + 4)
-            if plan is None and not self.thinking:
-                raise RuntimeError("Opening think terminated without producing a plan")
+        self._in_opening = True
+        try:
+            self.start_replan(jpegs, state, prompt=prompt, fixed_length=False, max_tokens=limit)
+            plan: Plan | None = None
+            while plan is None:
+                plan = self.advance_thinker(max_tokens=limit + 4)
+                if plan is None and not self.thinking:
+                    raise RuntimeError("Opening think terminated without producing a plan")
+        finally:
+            self._in_opening = False
         prefill_info = None
         if inject:
             t0 = self._now()
@@ -678,9 +685,13 @@ class SingleGpuDualRole:
                 fixed_length=queued.fixed_length,
                 max_tokens=queued.max_tokens,
             )
-            if deadline_s is not None and self._now() + margin_s >= deadline_s:
-                stats["deadline_yields"] += 1
-                return None
+            if deadline_s is not None:
+                now = self._now()
+                if now > deadline_s:
+                    stats["mid_episode_stall_ms"] += (now - deadline_s) * 1000.0
+                if now + margin_s >= deadline_s:
+                    stats["deadline_yields"] += 1
+                    return None
 
         with self._use(self._thinker_stream):
             if self._generation is None:
@@ -699,12 +710,16 @@ class SingleGpuDualRole:
                 clock=self._now,
                 margin_s=margin_s,
             )
-            elapsed_ms = (self._now() - t0) * 1000.0
+            t1 = self._now()
+            elapsed_ms = (t1 - t0) * 1000.0
             gen = self._generation
             if gen.last_steps > 0:
-                stats["slack_slices"] += 1
+                if not getattr(self, "_in_opening", False):
+                    stats["slack_slices"] += 1
                 stats["think_tokens_generated"] += gen.last_tokens_generated
                 stats["think_ms_total"] += elapsed_ms
+            if deadline_s is not None and t1 > deadline_s and not getattr(self, "_in_opening", False):
+                stats["mid_episode_stall_ms"] += (t1 - deadline_s) * 1000.0
             if gen.last_deadline_yield:
                 stats["deadline_yields"] += 1
             if plan is not None:
@@ -769,9 +784,15 @@ class SingleGpuDualRole:
                     )
                 mode = "fresh_obs"
             else:
-                info = self.actor_state.inject_reasoning_text(cleaned, max_text_tokens=max_text_tokens)
+                try:
+                    info = self.actor_state.inject_reasoning_text(cleaned, max_text_tokens=max_text_tokens)
+                except ValueError:
+                    return {"injected": False, "reason": "actor_kv_full"}
                 mode = "text_only"
-        inject_ms = (self._now() - t0) * 1000.0
+        t1 = self._now()
+        inject_ms = (t1 - t0) * 1000.0
+        if deadline_s is not None and t1 > deadline_s:
+            stats["mid_episode_stall_ms"] += (t1 - deadline_s) * 1000.0
         stats["inject_ms_total"] += inject_ms
         stats["plans_injected"] += 1
         out = dict(info) if isinstance(info, dict) else {"result": info}

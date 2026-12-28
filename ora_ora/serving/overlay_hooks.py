@@ -1081,6 +1081,7 @@ def _install_opt_kernel_hooks() -> None:
         import ora_ora.serving.thinker_sm120 as strict
 
         register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", strict.install_fp4)
+        register_post_import_patch("ora_sglang_mixed.nvfp4", strict.install_draft_fp4)
         if not _env_flag("ORA_VIT_FP8"):
             register_post_import_patch("sglang.srt.models.qwen3_vl", strict.install_vision)
     if thinker_sm120 or _env_flag("ORA_OPT_KERNELS"):

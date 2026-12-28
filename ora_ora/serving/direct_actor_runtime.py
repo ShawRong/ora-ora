@@ -449,14 +449,14 @@ def _install_sm120_decode_kernels(
             if (
                 input_t.is_cuda and input_t.ndim == 2 and input_t.dtype == torch.uint8
                 and input_sf is not None and out_dtype == torch.bfloat16
-                and 1 <= int(input_t.shape[0]) <= 8
+                and 1 <= int(input_t.shape[0]) <= 16
                 and weight.dtype == torch.uint8 and weight.stride() == (1, int(input_t.shape[1]))
                 and weight_sf.stride() == (1, int(input_t.shape[1]) * 2 // 16)
                 and int(out_features) >= 128 and (int(out_features) % 128) == 0
             ):
                 m = int(input_t.shape[0])
                 k = int(input_t.shape[1]) * 2
-                if (m == 1 and k >= 64 and k % 64 == 0) or (2 <= m <= 8 and k >= 256 and k % 256 == 0):
+                if (m == 1 and k >= 64 and k % 64 == 0) or (2 <= m <= 16 and k >= 256 and k % 256 == 0):
                     if counters is not None:
                         counters["w4a4_decode_hits"] += 1
                     return w4a4_mod.w4a4_decode_mm_fp4_sm120(

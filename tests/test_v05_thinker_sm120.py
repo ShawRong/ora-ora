@@ -23,6 +23,7 @@ from ora_ora.serving.thinker_sm120 import get_thinker_sm120_stats
 FLAG = "ORA_THINKER_SM120_KERNELS"
 DUAL = "ORA_THINKER_DUAL_ROW_FP4"
 MIXED = "ora_sglang_mixed.models"
+NVFP4 = "ora_sglang_mixed.nvfp4"
 MODEL_OPT = "sglang.srt.layers.quantization.modelopt_quant"
 VISION = "sglang.srt.models.qwen3_vl"
 
@@ -35,7 +36,7 @@ class Device(NamedTuple):
 # Metadata only. No storage, CUDA runtime, compiler, or model is needed.
 class Tensor:
     def __init__(self, *shape, dtype="bf16", device=0, contiguous=True):
-        self.shape, self.dtype, self.contiguous = shape, dtype, contiguous
+        self.shape, self.dtype, self._contiguous = shape, dtype, contiguous
         self.device = Device(device) if device is not None else None
         self.is_cuda = device is not None
         self.address = 256
@@ -53,7 +54,7 @@ class Tensor:
         return self.numel() * (2 if self.dtype == "bf16" else 4)
 
     def is_contiguous(self):
-        return self.contiguous
+        return self._contiguous
 
     def is_inference(self):
         return False
@@ -71,10 +72,18 @@ class Tensor:
 
     def t(self):
         out = copy(self)
-        out.shape, out.contiguous = self.shape[::-1], not self.contiguous
+        out.shape, out._contiguous = self.shape[::-1], not self._contiguous
         return out
 
     T = property(t)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, _ = key.indices(self.shape[0])
+            out = copy(self)
+            out.shape = (max(0, stop - start), *self.shape[1:])
+            return out
+        return copy(self)
 
     def clone(self):
         return copy(self)
@@ -82,6 +91,11 @@ class Tensor:
     def copy_(self, other):
         self.source = other
         return self
+
+    def contiguous(self):
+        out = copy(self)
+        out._contiguous = True
+        return out
 
 
 def _row_layer(n=12288, k=4096):
@@ -100,16 +114,26 @@ class TestThinkerSM120(unittest.TestCase):
                        is_current_stream_capturing=Mock(return_value=False),
                        current_stream=Mock(return_value=NS(cuda_stream=7)))
         torch = NS(bfloat16="bf16", float32="fp32", float8_e4m3fn="fp8", uint8="u8", cuda=self.cuda,
+                   cat=lambda seq, dim=0: Tensor(sum(t.shape[0] for t in seq), *seq[0].shape[1:]),
                    compiler=NS(is_compiling=Mock(return_value=False)), is_autocast_enabled=lambda: False)
         self.orig_row = Mock(return_value=object())
         self.orig_vision = Mock(return_value=object())
         self.orig_gemm = Mock(return_value=object())
+        self.orig_draft_fwd = Mock(return_value=object())
+        self.fp4_quantize = Mock(side_effect=lambda rows, scale, **kw: (
+            Tensor(rows.shape[0], rows.shape[1] // 2, dtype="u8"),
+            Tensor(((rows.shape[0] + 127) // 128) * 128, rows.shape[1] // 16, dtype="u8"),
+        ))
         self.mixed = NS(TargetRowMethod=type("TargetRowMethod", (), {"apply": self.orig_row}))
+        self.nvfp4 = NS(
+            PackedLinear=type("PackedLinear", (), {"forward": self.orig_draft_fwd}),
+            fp4_quantize=self.fp4_quantize,
+        )
         self.vision = NS(Qwen3VLMoeVisionModel=type("Qwen3VLMoeVisionModel", (), {"forward": self.orig_vision}))
         self.backend = Mock(return_value="cutlass")
         self.moq = NS(fp4_gemm=self.orig_gemm,
                       get_fp4_gemm_runner_backend=lambda: NS(get_flashinfer_backend=self.backend))
-        self.modules = {MIXED: self.mixed, MODEL_OPT: self.moq, VISION: self.vision}
+        self.modules = {MIXED: self.mixed, NVFP4: self.nvfp4, MODEL_OPT: self.moq, VISION: self.vision}
         self.enterContext(patch.dict(vars(import_module("ora_ora.kernels"))))
         self.enterContext(patch.dict(sys.modules, {"torch": torch, **self.modules}))
         self.enterContext(patch.dict(os.environ, {FLAG: "1"}, clear=True))
@@ -150,40 +174,89 @@ class TestThinkerSM120(unittest.TestCase):
         for n in (64, 4096, 10240, 12288):
             layer = _row_layer(n)
             layer.row_scale = layer.row_scale.view(-1)
-            for m in (*range(1, 9), 16, 17, 917, 1281):
+            for m in (*range(1, 9), 16, 64, 256, 917, 1281):
                 with self.subTest(m=m, n=n):
                     x = Tensor(m, 4096)
-                    kernel = self.w8decode if m <= 8 else self.w8prefill
-                    self.assertIs(self.row.apply(layer, x), kernel.return_value)
-                    args = kernel.call_args.args
-                    self.assertEqual(args[:2], (x, layer.weight))
-                    self.assertEqual(args[2].shape, (n,))
-                    self.assertEqual(args[2].data_ptr(), layer.row_scale.data_ptr())
-        self.orig_row.assert_not_called()
+                    if m <= 8:
+                        self.assertIs(self.row.apply(layer, x), self.w8decode.return_value)
+                        args = self.w8decode.call_args.args
+                        self.assertEqual(args[:2], (x, layer.weight))
+                        self.assertEqual(args[2].shape, (n,))
+                        self.assertEqual(args[2].data_ptr(), layer.row_scale.data_ptr())
+                    elif m >= 512 and n >= 8192:
+                        self.assertIs(self.row.apply(layer, x), self.w8prefill.return_value)
+                        args = self.w8prefill.call_args.args
+                        self.assertEqual(args[:2], (x, layer.weight))
+                    elif 9 <= m <= 16 and n <= 256:
+                        # Small-N M=16 splits into two M=8 w8a16_decode calls via torch.cat.
+                        continue
+                    else:
+                        self.assertIs(self.row.apply(layer, x), self.orig_row.return_value)
         self.assertFalse(any(before.values()))
         stats = get_thinker_sm120_stats()
-        self.assertEqual((stats["w8a16_decode_hits"], stats["w8a16_prefill_hits"]), (32, 16))
-        self.assertEqual((stats["fallbacks"], stats["errors"]), (0, 0))
+        self.assertEqual((stats["w8a16_decode_hits"], stats["w8a16_prefill_hits"]), (32, 4))
+        self.assertEqual(stats["errors"], 0)
 
     def test_w8a16_preserves_leading_dimensions(self):
         self.install()
-        layer = _row_layer()
-        for shape, kernel in (((2, 4, 4096), self.w8decode), ((2, 8, 4096), self.w8prefill)):
+        layer = _row_layer(n=12288)
+        for shape, kernel in (((2, 4, 4096), self.w8decode), ((2, 256, 4096), self.w8prefill)):
             x = Tensor(*shape)
             self.assertIs(self.row.apply(layer, x), kernel.return_value)
             self.assertIs(kernel.call_args.args[0], x)
 
+    def test_w8a16_small_n_m16_split_decode(self):
+        self.install()
+        self.w8decode.side_effect = lambda x, w, s: Tensor(x.shape[0], w.shape[0])
+        layer = _row_layer(n=64, k=4096)
+        out = self.row.apply(layer, Tensor(16, 4096))
+        self.assertEqual(out.shape, (16, 64))
+        self.assertEqual(self.w8decode.call_count, 2)
+        self.assertEqual([c.args[0].shape for c in self.w8decode.call_args_list], [(8, 4096), (8, 4096)])
+        self.assertEqual(get_thinker_sm120_stats(self.mixed)["w8a16_decode_hits"], 1)
+
+    def test_draft_packed_linear_w4a4_m16_dispatch(self):
+        self.install()
+        self.w4decode.side_effect = lambda a, b, *rest, **kw: Tensor(a.shape[0], b.shape[0])
+        draft = self.nvfp4.PackedLinear()
+        draft.packed = Tensor(12288, 2048, dtype="u8")
+        draft.weight_scales = Tensor(12288, 256, dtype="u8")
+        draft.alpha = Tensor(dtype="fp32")
+        draft.input_quant = Tensor(dtype="fp32")
+
+        # Cold capture falls back cleanly
+        self.cuda.is_current_stream_capturing.return_value = True
+        self.assertIs(draft.forward(Tensor(16, 4096)), self.orig_draft_fwd.return_value)
+        self.cuda.is_current_stream_capturing.return_value = False
+
+        # Eager M=16 hits w4a4_decode with b_is_transposed=False and warms capture
+        out = draft.forward(Tensor(1, 16, 4096))
+        self.assertEqual(out.shape, (1, 16, 12288))
+        self.assertEqual(self.w4decode.call_args.kwargs, {"b_is_transposed": False})
+
+        # Warm capture hits w4a4_decode directly
+        self.cuda.is_current_stream_capturing.return_value = True
+        out_cap = draft.forward(Tensor(16, 4096))
+        self.assertEqual(out_cap.shape, (16, 12288))
+        self.cuda.is_current_stream_capturing.return_value = False
+
+        # M=17 falls back to original PackedLinear.forward
+        self.assertIs(draft.forward(Tensor(17, 4096)), self.orig_draft_fwd.return_value)
+        stats = get_thinker_sm120_stats(self.nvfp4)
+        self.assertEqual((stats["w4a4_decode_hits"], stats["fallbacks"], stats["errors"]), (2, 2, 0))
+
     def test_w8a16_falls_back_to_original_without_approximate_dispatch(self):
         self.install(ORA_OPT_KERNELS="1", ORA_FP8_DUAL_PASS="1")
-        layer, x = _row_layer(), Tensor(16, 4096)
-        for bad in (Tensor(0, 4096), Tensor(9, 4096), Tensor(15, 4096), Tensor(16, 4096, dtype="fp16"),
-                    Tensor(16, 4096, contiguous=False), Tensor(8, 4096, device=None), Tensor(4, 2048)):
+        layer, x = _row_layer(n=12288), Tensor(917, 4096)
+        for bad in (Tensor(0, 4096), Tensor(9, 4096), Tensor(16, 4096), Tensor(64, 4096),
+                    Tensor(917, 4096, dtype="fp16"), Tensor(917, 4096, contiguous=False),
+                    Tensor(8, 4096, device=None), Tensor(4, 2048)):
             self.assertIs(self.row.apply(layer, bad), self.orig_row.return_value)
-        for bad in (_row_layer(k=4095), NS(weight=layer.weight, row_scale=Tensor(1, dtype="fp32")),
+        for bad in (_row_layer(n=12288, k=4095), NS(weight=layer.weight, row_scale=Tensor(1, dtype="fp32")),
                     NS(weight=Tensor(12288, 4096), row_scale=layer.row_scale),
                     NS(weight=layer.weight, row_scale=Tensor(12288))):
             self.assertIs(self.row.apply(bad, x), self.orig_row.return_value)
-        self.assertIs(self.row.apply(_row_layer(k=4095), Tensor(16, 4095)), self.orig_row.return_value)
+        self.assertIs(self.row.apply(_row_layer(n=12288, k=4095), Tensor(917, 4095)), self.orig_row.return_value)
         bias = object()
         self.assertIs(self.row.apply(layer, x, bias=bias), self.orig_row.return_value)
         self.orig_row.assert_called_with(self.row, layer, x, bias=bias)
@@ -322,9 +395,9 @@ class TestThinkerSM120(unittest.TestCase):
         torch = NS(cuda=self.cuda, float32="fp32", float16="fp16", empty=Mock(side_effect=lambda *a, **kw: object()))
         with (patch.object(prefill, "_IMPL", impl), patch.object(impl, "torch", torch),
               patch.object(impl, "_SCRATCH", scratch)):
-            layer, x = _row_layer(), Tensor(16, 4096)
+            layer, x = _row_layer(n=12288), Tensor(512, 4096)
             self.assertIs(self.row.apply(layer, x), self.w8prefill.return_value)
-            impl._get_scratch(x.device, 7, 16, 4096)
+            impl._get_scratch(x.device, 7, 512, 4096)
             old = scratch[0, 7]
             self.cuda.is_current_stream_capturing.return_value = True
             torch.empty.reset_mock()

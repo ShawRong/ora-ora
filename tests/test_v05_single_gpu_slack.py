@@ -370,6 +370,32 @@ class DeadlineSlackTests(unittest.TestCase):
         rt.tick(["j"], [0.0], publish=lambda res: order.append("publish"))
         self.assertEqual(order, ["publish", "flush"])
 
+    def test_deadline_overrun_accumulates_real_mid_episode_stall_ms(self):
+        clock = _FakeClock(70.0)
+        rt, policy = _make_runtime(clock=clock, think_tokens=4, deadline_margin_ms=1.0)
+        rt._generation = dual._Generation(policy, 4, fixed_length=True)
+
+        def slow_consume(tok_id):
+            clock.advance_ms(12.0)  # exceeds 10 ms deadline by 2 ms
+            return _Scores([0, 9, 1, 0, 10, 0])
+
+        rt.thinker_state.consume = slow_consume
+        deadline = clock() + 0.010
+        rt.advance_thinker(deadline_s=deadline)
+        self.assertAlmostEqual(rt.telemetry()["mid_episode_stall_ms"], 2.0, places=3)
+
+    def test_inject_plan_handles_actor_kv_full_and_opening_excludes_slack_slices(self):
+        clock = _FakeClock(80.0)
+        rt, _ = _make_runtime(clock=clock, opening_think_tokens=8)
+        rt.thinker_state.consume.side_effect = lambda tok: _Scores([0, 0, 9, 0, 0, 0])
+        with patch.object(dual, "_copy_gdn", return_value=0.03):
+            rt.run_opening_think(["j"], [0.0], "Spell ABC")
+        self.assertEqual(rt.telemetry()["slack_slices"], 0)
+
+        rt.actor_state.inject_reasoning_text.side_effect = ValueError("Reasoning injection exceeds Actor KV window")
+        res = rt.inject_plan(dual.Plan((1,), "Pick C"), deadline_s=clock() + 0.080)
+        self.assertEqual(res, {"injected": False, "reason": "actor_kv_full"})
+
 
 if __name__ == "__main__":
     unittest.main()

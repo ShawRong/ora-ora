@@ -376,10 +376,17 @@ class SharedWorkerDeployment:
         self, *, runtime_profile: str = "ordinary", fast_w8a8_prefill: bool | None = None,
         ora_serve_script: str = "serving/sglang/serve.py",
     ) -> dict[str, Any]:
+        from dataclasses import replace as _dc_replace
+
         self.validate()
-        actor = self.shared_worker.actor_config()
-        if runtime_profile != actor.profile or fast_w8a8_prefill is False:
-            raise ValueError("SingleGpuDualRole requires --profile oh-my-gah with W8A8 prefill")
+        worker = (
+            _dc_replace(self.shared_worker, fast_w8a8_prefill=bool(fast_w8a8_prefill))
+            if fast_w8a8_prefill is not None
+            else self.shared_worker
+        )
+        actor = worker.actor_config()
+        if runtime_profile != actor.profile:
+            raise ValueError("SingleGpuDualRole requires --profile oh-my-gah")
         return {
             "name": self.name, "profile": self.profile, "target_arch": self.target_arch,
             "runtime_profile": runtime_profile, "deployment_mode": "single_gpu_shared_1plus1",
@@ -390,7 +397,7 @@ class SharedWorkerDeployment:
                              "actor_gpu_id": 0, "thinker_gpu_id": 0},
             "requires_ora_ora_overlay": True,
             "runtime": "ora_ora.serving.single_gpu_dual_role.SingleGpuDualRole",
-            "shared_worker": asdict(self.shared_worker),
+            "shared_worker": asdict(worker),
             "env": {**actor.environment(), "PYTHONPATH": _serving_pythonpath(ora_serve_script, True)},
             "gdn_bridge": {"enabled": True, "transport": "d2d"},
         }
