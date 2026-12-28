@@ -262,24 +262,70 @@ class TestOverlayInstallerAndHooks(unittest.TestCase):
         self.assertIn("gdn_sync_sid", fake_chain._KNOWN)
         self.assertIn("preserve_gdn", fake_chain._KNOWN)
 
-        # 4. Launch plan wires ORA_FAST_HOST_PIPE=1, ORA_MIXED_PREFILL_W8A8=0 default, and --fast-w8a8-prefill opt-in
+        # 4. Launch plan wires ORA_FAST_HOST_PIPE=1, ORA_VISION_GRAPH_FA4=1, and flashinfer
         rc_def, out_def = _run_cli(["serve", "--config", str(CONFIGS_DIR / "pair_2gpu_nvfp4.yaml"), "--dry-run"])
         self.assertEqual(rc_def, 0)
         plan_def = json.loads(out_def)
         self.assertEqual(plan_def["actor"]["env"]["ORA_FAST_HOST_PIPE"], "1")
-        self.assertEqual(plan_def["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "0")
         self.assertEqual(plan_def["actor"]["env"]["ORA_VISION_GRAPH_FA4"], "1")
         self.assertEqual(plan_def["actor"]["env"]["OMNI_ATTENTION_BACKEND"], "flashinfer")
         self.assertIn("overlay", plan_def["actor"]["env"]["PYTHONPATH"])
 
-        with patch("sys.stderr", new_callable=io.StringIO) as err:
-            rc_fast, out_fast = _run_cli(
-                ["serve", "--config", str(CONFIGS_DIR / "pair_2gpu_nvfp4.yaml"), "--fast-w8a8-prefill", "--dry-run"]
-            )
-        self.assertEqual(rc_fast, 0)
-        plan_fast = json.loads(out_fast)
-        self.assertIn(plan_fast["profile_notice"], err.getvalue())
-        self.assertEqual(plan_fast["actor"]["env"]["ORA_MIXED_PREFILL_W8A8"], "1")
+        # 5. Serving module CPU import contract & mtp_action_drafter
+        from ora_ora.serving import inspect_serving_runtime, mtp_action_drafter as mtp, vision_graph_sm120
+        import ast
+        from importlib import import_module
+        from importlib.util import resolve_name
+
+        serving_dir = REPO_ROOT / "ora_ora" / "serving"
+        gpu_modules = {"fsq_gpu_decode", "gdn_transport_ring"}
+        for source in serving_dir.glob("*.py"):
+            for node in ast.walk(ast.parse(source.read_text(), filename=str(source))):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith("ora_ora."):
+                            import_module(alias.name)
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                name = resolve_name("." * node.level + (node.module or ""), "ora_ora.serving")
+                if name.split(".")[0] != "ora_ora":
+                    continue
+                for alias in node.names:
+                    target = name.rsplit(".", 1)[-1]
+                    if target in gpu_modules:
+                        tree = ast.parse((serving_dir / f"{target}.py").read_text())
+                        self.assertIn(alias.name, {getattr(n, "name", None) for n in tree.body})
+                    elif name == "ora_ora.serving" and alias.name in gpu_modules:
+                        self.assertTrue((serving_dir / f"{alias.name}.py").is_file())
+                    else:
+                        self.assertTrue(hasattr(import_module(name), alias.name))
+
+        self.assertFalse(vision_graph_sm120.enabled())
+        rt = inspect_serving_runtime(ora_serve_script="/nonexistent/serve.py")
+        self.assertTrue(rt.gdn_ring_overlay_available)
+        self.assertTrue(rt.thinker_sm120_overlay_available)
+        self.assertFalse(rt.ready)
+
+        self.addCleanup(mtp.reset_session)
+        self.assertTrue(mtp.is_temporal_repeat(" TEMPORAL_REPEAT "))
+        self.assertFalse(mtp.is_temporal_repeat("learned.pt"))
+        req = types.SimpleNamespace(rid="episode:3")
+        self.assertEqual(mtp._resolve_session_id(req, 0), "episode")
+        mtp._record_prev_fsq("episode", list(range(5)))
+        self.assertEqual(mtp.repeat_slots("episode"), [mtp.FSQ_BASE + i for i in range(5)])
+        mtp.reset_session("episode")
+        self.assertEqual(mtp.repeat_slots("episode"), [-1] * 5)
+
+        for mode, expected in (("auto", "pinned_shm"), ("pinned_shm", "pinned_shm"), ("ogdn1_file", "ogdn1_file")):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"ORA_GDN_TRANSPORT": mode}):
+                self.assertEqual(overlay_hooks._get_gdn_transport_mode(), expected)
+
+        for name in ("", "temporal_repeat"):
+            original = lambda *a, **kw: None
+            mod = types.SimpleNamespace(_forced_suffix=lambda *a, **kw: None, _skip_draft=original)
+            with patch.dict(os.environ, ORA_MTP_DRAFTER_CKPT=name):
+                overlay_hooks._patch_dflash_serving_patches_module(mod)
+                self.assertEqual(mod._skip_draft is original, not name)
 
     def test_04_wait_port_tcp_readiness_and_timeout(self) -> None:
         # Bind an ephemeral local TCP listener and verify wait_port returns True immediately

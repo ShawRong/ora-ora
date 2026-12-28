@@ -20,38 +20,33 @@ python3 -m pip install -e ".[serve]"
 ora-ora install-overlay --ora-root "$ORA_REPO_DIR"
 ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --check
 ./scripts/download_models.sh --precision nvfp4
-ora-ora doctor --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
+ora-ora doctor --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml
 ```
 
-## Choose a Profile & Precision
+## Choose a Profile
 
 - **Flagship default (`100%` native `policy-nvfp4 + dflash2-nvfp4`, strict `W8A16`):** Both `--profile ordinary`
-  (SGLang) and `--profile oh-my-gah` (`DirectActor`) default to **strict lossless `W8A16`** prefill
-  (`64` W4A4 MLPs + `88` strict W8A16 Attn/GDN + BF16 ViT + BF16 `lm_head`), zero-weight target-verified
-  `TemporalRepeat` (`M=4` + post-response `LazySuffix`), `max_text_tokens=2048`, and in-graph anti-stall
-  (`prevent_repeats=True`, `adaptive_action_temperature=True`, `base=0.05`).
+  (SGLang) and `--profile oh-my-gah` (`DirectActor` by default, or pass `--actor-runner sglang`) enforce
+  **strict lossless `W8A16`** prefill (`64` W4A4 MLPs + `88` strict W8A16 Attn/GDN + BF16 ViT + BF16 `lm_head`),
+  zero-weight target-verified `TemporalRepeat` (`M=4` + post-response `LazySuffix`), `max_text_tokens=2048`,
+  and in-graph anti-stall (`prevent_repeats=True`, `adaptive_action_temperature=True`, `base=0.05`).
 - **v0.5.0 Full-Blood Opt-Ins:** Add `ORA_THINKER_SM120_KERNELS=1` (Thinker SM120 v2 + `W4A4 M=9..16` DFlash2),
   `ORA_PREFIX_INVARIANT_GRAPH=1` (reuse 1 captured Actor graph across replans), and
   `ORA_VISION_PEER_SOCKET=/dev/shm/ora-vision.sock` (`VisionPeer` GPU-to-GPU ViT offload).
-- **Opt-in `W8A8`:** Pass `--fast-w8a8-prefill` (or set `actor.mixed_prefill_w8a8: true`) for `44.82 ms`
-  Paced (`22.31 Hz`), noting `W8A8` reduces OOD puzzle accuracy (`21/30` vs `26/30` under strict `W8A16`).
 - Disable Actor drafting with `--no-temporal-repeat` or `actor.mtp_drafter.enabled: false`.
 
 ## Two GPUs, Flagship `1+1` Pair
 
-GPU 0 runs `DirectActor` and GPU 1 runs `Thinker + DFlash2` over `pinned_shm`.
+GPU 0 runs `DirectActor` (under `--profile oh-my-gah`) and GPU 1 runs `Thinker + DFlash2` over `pinned_shm`.
 
 ```bash
-# Same-precision NVFP4 + NVFP4 (flagship strict W8A16):
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
+# Same-precision NVFP4 + NVFP4 (flagship strict W8A16 DirectActor + Thinker):
+ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml
 
 # Full-blood v0.5.0 (Thinker SM120 v2 + Prefix-Invariant Graph + VisionPeer):
 ORA_THINKER_SM120_KERNELS=1 ORA_PREFIX_INVARIANT_GRAPH=1 \
   ORA_VISION_PEER_SOCKET=/dev/shm/ora-vision.sock \
-  ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
-
-# Hetero-precision NVFP4 DirectActor + FP8 Thinker (shared 51.51 MB GDN layout):
-ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_mixed_nvfp4_fp8.yaml --actor-runner direct_actor
+  ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml
 
 # Standard SGLang 1+1 (lossless W8A16):
 ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
@@ -61,7 +56,7 @@ ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
 
 ```bash
 # Single-GPU DirectActor (strict W8A16):
-ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
+ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_nvfp4.yaml
 
 # Single-GPU shared-weight 1+1 plan (14.20 / 16.11 GiB VRAM, 42 us D2D GDN, optional DFlash2 418.3 tok/s):
 ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run

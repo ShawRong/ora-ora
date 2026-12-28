@@ -1,4 +1,6 @@
-# NVFP4 Actor on GPU 0 and NVFP4 Thinker with DFlash2 on GPU 1.
+# Flagship 2-GPU 1+1 NVFP4 deployment (Actor on GPU 0, Thinker + DFlash2 on GPU 1).
+# Under --profile oh-my-gah, automatically runs DirectActor (strict lossless W8A16) unless --actor-runner sglang is passed.
+# Under --profile ordinary, runs SGLang Actor + SGLang Thinker with lossless W8A16 and TemporalRepeat.
 name: pair_2gpu_nvfp4
 profile: P2_pair_2gpu
 target_arch: sm_120a
@@ -7,6 +9,9 @@ actor:
   gpu_id: 0
   host: 127.0.0.1
   port: 18060
+  max_clients: 1
+  max_context_tokens: 24576
+  mem_fraction_static: 0.72
   precision: nvfp4
   checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
   quantization: modelopt_fp4
@@ -30,6 +35,9 @@ thinker:
   gpu_id: 1
   host: 127.0.0.1
   port: 18061
+  max_clients: 1
+  max_context_tokens: 24576
+  mem_fraction_static: 0.80
   precision: nvfp4
   checkpoint: ${ORA_MODEL_DIR:-./models}/policy-nvfp4
   dflash2_checkpoint: ${ORA_MODEL_DIR:-./models}/dflash2-nvfp4
@@ -37,7 +45,6 @@ thinker:
   fp4_gemm_backend: flashinfer_cutlass
   external_model_package: ora_sglang_mixed
   think_only: true
-  max_context_tokens: 24576
   vision_attention: fa4
   vision_graph: true
   opt_kernels: true

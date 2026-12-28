@@ -905,99 +905,14 @@ def _patch_dflash_serving_patches_module(module: Any) -> None:
 def _patch_ora_sglang_mixed_models(module: Any) -> None:
     if getattr(module, "_ora_ora_mixed_patched", False):
         return
-    if os.environ.get("ORA_THINKER_SM120_KERNELS") == "1" and not _env_flag("ORA_MIXED_PREFILL_W8A8"):
+    if os.environ.get("ORA_THINKER_SM120_KERNELS") == "1":
         from ora_ora.serving.thinker_sm120 import install_target_row
 
-        # Strict misses must go directly to row_gemm, including in the preview profile.
         if install_target_row(module):
             module._ora_ora_mixed_patched = True
-        return
-    if not _env_flag("ORA_OPT_KERNELS"):
-        return
-    cls = getattr(module, "TargetRowMethod", None)
-    if cls is None:
-        return
-
-    dual_pass = None
-    if _env_flag("ORA_FP8_DUAL_PASS"):
-        from ora_ora.kernels.fp8_fp16acc_sm120 import try_fp8_linear as dual_pass
-    orig_apply = cls.apply
-    cache: dict[str, Any] = {"init": False, "disp": None, "splitk": None, "quant": None, "fp8_mm": None}
-
-    def _ensure_cache() -> dict[str, Any]:
-        if not cache["init"]:
-            cache["init"] = True
-            try:
-                from ora_ora.serving.sm120_static_dispatch import Sm120StaticDispatcher, get_active_dispatcher
-
-                cache["disp"] = get_active_dispatcher() or Sm120StaticDispatcher()
-            except Exception:
-                pass
-            try:
-                from ora_ora.serving.splitk_w8a16_sm120 import splitk_w8a16_gemm
-
-                cache["splitk"] = splitk_w8a16_gemm
-            except Exception:
-                pass
-            try:
-                from sglang.kernels.ops.gemm import fp8_scaled_mm
-                from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
-
-                cache["quant"] = sglang_per_token_quant_fp8
-                cache["fp8_mm"] = fp8_scaled_mm
-            except Exception:
-                pass
-        return cache
-
-    def _patched_apply(self: Any, layer: Any, x: Any, bias: Any = None) -> Any:
-        import torch
-
-        if bias is not None:
-            return orig_apply(self, layer, x, bias)
-        if x.dtype == torch.bfloat16:
-            opt = _ensure_cache()
-            x2d = x.reshape(-1, x.shape[-1])
-            m = int(x2d.shape[0])
-            n, k = int(layer.weight.shape[0]), int(layer.weight.shape[1])
-            # The resolved profile controls W8A8. W8A16 preserves the lossless prefill path.
-            if m >= 64 and _env_flag("ORA_MIXED_PREFILL_W8A8", "0") and opt["quant"] is not None:
-                qx, xs = opt["quant"](x2d)
-                if n < 1024:
-                    out = torch._scaled_mm(
-                        qx, layer.weight.t(), scale_a=xs, scale_b=layer.row_scale.view(1, -1), out_dtype=torch.bfloat16
-                    )
-                    return out.reshape(*x.shape[:-1], n)
-                if opt["fp8_mm"] is not None:
-                    out = opt["fp8_mm"](
-                        qx, layer.weight.t(), xs, layer.row_scale.view(-1), out_dtype=torch.bfloat16
-                    )
-                    return out.reshape(*x.shape[:-1], n)
-            if dual_pass is not None and m < 64:
-                out = dual_pass(x, layer.weight, layer.row_scale)
-                if out is not None:
-                    return out
-            # Decode narrow N<=128 -> Split-K W8A16 SM120
-            if m <= 16 and n <= 128 and opt["disp"] is not None and opt["splitk"] is not None:
-                backend, rule = opt["disp"].select_fp8_backend(
-                    m, n, k, is_capturing=torch.cuda.is_current_stream_capturing()
-                )
-                if rule is not None and backend == "splitk_w8a16_sm120":
-                    out = opt["splitk"](x2d, layer.weight, layer.row_scale.view(-1))
-                    return out.reshape(*x.shape[:-1], n)
-        return orig_apply(self, layer, x, bias)
-
-    cls.apply = _patched_apply
-    module._ora_ora_mixed_patched = True
-
-
-def _patch_dual_row_fp4(module: Any) -> None:
-    from ora_ora.serving.sm120_static_dispatch import install_dual_row_fp4_thinker_hook
-
-    install_dual_row_fp4_thinker_hook(module)
 
 
 def _install_opt_kernel_hooks() -> None:
-    thinker_sm120 = os.environ.get("ORA_THINKER_SM120_KERNELS") == "1"
     if _env_flag("ORA_VISION_GRAPH_FA4"):
         def _install_vision_fa4(module: Any) -> None:
             from ora_ora.serving.vision_graph_sm120 import install_vision_tail_fa4
@@ -1006,90 +921,13 @@ def _install_opt_kernel_hooks() -> None:
 
         register_post_import_patch("sglang.srt.model_executor.one_model_vision_tail", _install_vision_fa4)
 
-    if _env_flag("ORA_OPT_KERNELS"):
-        if _env_flag("ORA_VIT_FP8"):
-            from ora_ora.serving.preview_hooks import install_vision
-
-            register_post_import_patch("sglang.srt.models.qwen3_vl", install_vision)
-        if _env_flag("ORA_FUSED_NORM_NVFP4"):
-            from ora_ora.serving.preview_hooks import install_norm
-
-            register_post_import_patch("sglang.srt.layers.layernorm", install_norm)
-        state: dict[str, Any] = {"disp": None, "fp8_hooked": False, "fp4_hooked": False}
-
-        def _get_disp() -> Any:
-            if state["disp"] is None:
-                from ora_ora.serving.sm120_static_dispatch import Sm120StaticDispatcher
-
-                state["disp"] = Sm120StaticDispatcher()
-            return state["disp"]
-
-        def _install_fp8(module: Any) -> None:
-            from ora_ora.serving.sm120_static_dispatch import install_sglang_fp8_hook
-
-            if install_sglang_fp8_hook(module, dispatcher=_get_disp()):
-                state["fp8_hooked"] = True
-
-        def _install_fp4(module: Any) -> None:
-            from ora_ora.serving.sm120_static_dispatch import install_sglang_hook
-
-            if install_sglang_hook(module, dispatcher=_get_disp()):
-                state["fp4_hooked"] = True
-
-        def _prewarm(runner: Any) -> None:
-            disp = _get_disp()
-            raw_dev = getattr(getattr(runner, "model_runner", None), "device", "cuda:0")
-            dev = "cuda:0" if str(raw_dev) == "cuda" else str(raw_dev)
-            if (state["fp8_hooked"] or state["fp4_hooked"]) and not disp._fp8_prewarmed:
-                disp.prewarm_fp8_whitelisted_shapes(device=dev)
-            q = str(
-                getattr(getattr(getattr(runner, "model_runner", None), "model_config", None), "quantization", "") or ""
-            ).lower()
-            if state["fp4_hooked"] and ("fp4" in q) and not disp._prewarmed:
-                disp.prewarm_whitelisted_shapes(device=dev)
-
-        def _wrap_runner(cls_name: str) -> Callable[[Any], None]:
-            def _installer(module: Any) -> None:
-                cls = getattr(module, cls_name, None)
-                if cls is None or getattr(cls, "_ora_ora_prewarm_wrapped", False):
-                    return
-                orig_capture = cls._capture
-
-                def _wrapped_capture(self: Any) -> Any:
-                    _prewarm(self)
-                    return orig_capture(self)
-
-                cls._capture = _wrapped_capture
-                cls._ora_ora_prewarm_wrapped = True
-
-            return _installer
-
-        register_post_import_patch("sglang.srt.layers.quantization.fp8_utils", _install_fp8)
-        register_post_import_patch("sglang.srt.layers.quantization.fp8", _install_fp8)
-        if not thinker_sm120:
-            register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", _install_fp4)
-        register_post_import_patch(
-            "sglang.srt.model_executor.runner.decode_cuda_graph_runner",
-            _wrap_runner("DecodeCudaGraphRunner"),
-        )
-        register_post_import_patch(
-            "sglang.srt.model_executor.runner.prefill_cuda_graph_runner",
-            _wrap_runner("PrefillCudaGraphRunner"),
-        )
-
-    if thinker_sm120:
+    if os.environ.get("ORA_THINKER_SM120_KERNELS") == "1":
         import ora_ora.serving.thinker_sm120 as strict
 
         register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", strict.install_fp4)
         register_post_import_patch("ora_sglang_mixed.nvfp4", strict.install_draft_fp4)
-        if not _env_flag("ORA_VIT_FP8"):
-            register_post_import_patch("sglang.srt.models.qwen3_vl", strict.install_vision)
-    if thinker_sm120 or _env_flag("ORA_OPT_KERNELS"):
+        register_post_import_patch("sglang.srt.models.qwen3_vl", strict.install_vision)
         register_post_import_patch("ora_sglang_mixed.models", _patch_ora_sglang_mixed_models)
-
-    # Wrap the existing FP4 dispatch so decode and provider misses retain its behavior.
-    if os.environ.get("ORA_THINKER_DUAL_ROW_FP4") == "1":
-        register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", _patch_dual_row_fp4)
 
     register_post_import_patch("action_head", _patch_action_head_module)
     register_post_import_patch("dflash_gpu_chain", _patch_dflash_gpu_chain_module)
@@ -1317,17 +1155,110 @@ def create_fsq_decoder(policy: Any, fallback_factory: Callable[[], Any]) -> Any:
     return fsq
 
 
+def _install_route_feedback(cls: type) -> None:
+    """Attach the scheduler's pre-mask route to the matching observation's debug event."""
+    if getattr(cls, "_ora_route_feedback", False):
+        return
+    original = cls.infer
+
+    async def infer(self, observation):
+        fields = None
+        async for event in original(self, observation):
+            if fields is None and self.session.turn:
+                fields = {}
+                path = Path(f"/dev/shm/ora_rt_{self.session.session_id}_{self.session.turn - 1}")
+                if path.is_file():
+                    probability, wanted, entropy = path.read_text().split()
+                    path.unlink()
+                    fields = {
+                        "server.p_think": float(probability),
+                        "server.want_think": bool(int(wanted)),
+                        "server.action_entropy_h0": float(entropy),
+                    }
+            if fields and hasattr(event, "fields"):
+                event.fields.update(fields)
+            yield event
+
+    cls.infer = infer
+    cls._ora_route_feedback = True
+
+
+def decode_jpeg_exact(
+    raw_jpeg: bytes | bytearray | memoryview,
+    expected_shape: tuple[int, int, int] = (450, 600, 3),
+    *,
+    backend: str = "auto",
+    out_buf: Any = None,
+) -> Any:
+    """Decode JPEG bytes into an HWC uint8 RGB buffer using torchvision/cv2/PIL."""
+    import io
+    import numpy as np
+    from PIL import Image
+    import torch
+
+    exp_h, exp_w, exp_c = int(expected_shape[0]), int(expected_shape[1]), int(expected_shape[2])
+    if exp_c != 3:
+        raise ValueError(f"Only 3-channel RGB expected_shape supported, got {expected_shape}")
+    mode = str(backend).strip().lower()
+    if mode not in ("auto", "torchvision", "pil", "cv2"):
+        raise ValueError(f"Unsupported decoder backend: {backend!r}")
+
+    tv_decode = None
+    if mode in ("auto", "torchvision"):
+        try:
+            from torchvision.io import decode_jpeg as tv_decode
+        except Exception:
+            tv_decode = None
+
+    cv2_mod = None
+    if mode == "cv2":
+        try:
+            import cv2 as cv2_mod
+        except Exception:
+            cv2_mod = None
+
+    if tv_decode is not None:
+        raw_bytes = raw_jpeg if isinstance(raw_jpeg, (bytes, bytearray)) else bytes(raw_jpeg)
+        chw = tv_decode(torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8))
+        if chw.ndim == 3 and chw.shape[0] == 3 and chw.shape[1] == exp_h and chw.shape[2] == exp_w:
+            if out_buf is not None:
+                torch.from_numpy(out_buf).copy_(chw.permute(1, 2, 0))
+                return out_buf
+            return chw.permute(1, 2, 0).contiguous().numpy()
+        hwc = chw.permute(1, 2, 0).contiguous().numpy()
+        with Image.fromarray(hwc, mode="RGB") as im:
+            arr = np.asarray(im.resize((exp_w, exp_h), resample=Image.Resampling.BICUBIC), dtype=np.uint8)
+    elif cv2_mod is not None:
+        bgr = cv2_mod.imdecode(np.frombuffer(raw_jpeg, dtype=np.uint8), cv2_mod.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError("cv2.imdecode failed on JPEG payload")
+        rgb = cv2_mod.cvtColor(bgr, cv2_mod.COLOR_BGR2RGB)
+        if rgb.shape != (exp_h, exp_w, 3):
+            with Image.fromarray(rgb, mode="RGB") as im:
+                arr = np.asarray(im.resize((exp_w, exp_h), resample=Image.Resampling.BICUBIC), dtype=np.uint8)
+        else:
+            arr = rgb
+    else:
+        with Image.open(io.BytesIO(raw_jpeg), formats=("JPEG",)) as im:
+            rgb_im = im if im.mode == "RGB" else im.convert("RGB")
+            if (rgb_im.height, rgb_im.width) != (exp_h, exp_w):
+                rgb_im = rgb_im.resize((exp_w, exp_h), resample=Image.Resampling.BICUBIC)
+            arr = np.asarray(rgb_im, dtype=np.uint8)
+
+    if out_buf is not None:
+        np.copyto(out_buf, arr)
+        return out_buf
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
 def install_fast_host_jpeg_hook(streaming_server_cls: Any, stream_srv_mod: Any) -> None:
     """Wrap `StreamingInferenceServer._observation_from_message` with 3-cam parallel JPEG decode."""
     if os.environ.get("ORA_PROFILE") == "oh-my-gah" and hasattr(sys.modules["__main__"], "SglangSession"):
-        from ora_ora.serving.preview_hooks import install_route_feedback
-
-        install_route_feedback(sys.modules["__main__"].SglangSession)
+        _install_route_feedback(sys.modules["__main__"].SglangSession)
     if not _env_flag("ORA_FAST_HOST_PIPE") or getattr(streaming_server_cls, "_ora_ora_jpeg_patched", False):
         return
     from concurrent.futures import ThreadPoolExecutor
     import torch
-    from ora_ora.serving.async_overlap_runtime import decode_jpeg_exact
 
     jpeg_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ora-ora-jpeg")
     orig_decode = streaming_server_cls._observation_from_message

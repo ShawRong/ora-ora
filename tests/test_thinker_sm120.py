@@ -1,6 +1,6 @@
 # Copyright 2026 Shuo Rong
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only SGLang Thinker dispatch and launch-plan contracts."""
+"""CPU-only SGLang Thinker SM120 dispatch and launch-plan contracts."""
 
 from __future__ import annotations
 
@@ -17,11 +17,10 @@ from unittest.mock import Mock, patch
 
 from ora_ora.cli import _merge_role_env
 from ora_ora.config import ThinkerConfig, load_deployment_config
-from ora_ora.serving import overlay_hooks, sm120_static_dispatch as dispatch
+from ora_ora.serving import overlay_hooks
 from ora_ora.serving.thinker_sm120 import get_thinker_sm120_stats
 
 FLAG = "ORA_THINKER_SM120_KERNELS"
-DUAL = "ORA_THINKER_DUAL_ROW_FP4"
 MIXED = "ora_sglang_mixed.models"
 NVFP4 = "ora_sglang_mixed.nvfp4"
 MODEL_OPT = "sglang.srt.layers.quantization.modelopt_quant"
@@ -168,7 +167,7 @@ class TestThinkerSM120(unittest.TestCase):
             self.assertFalse(any(get_thinker_sm120_stats().values()))
 
     def test_w8a16_all_decode_verify_and_prefill_shapes(self):
-        self.install(ORA_OPT_KERNELS="1", ORA_FP8_DUAL_PASS="1")
+        self.install(ORA_OPT_KERNELS="1")
         self.install()
         before = get_thinker_sm120_stats(self.mixed)
         for n in (64, 4096, 10240, 12288):
@@ -188,7 +187,6 @@ class TestThinkerSM120(unittest.TestCase):
                         args = self.w8prefill.call_args.args
                         self.assertEqual(args[:2], (x, layer.weight))
                     elif 9 <= m <= 16 and n <= 256:
-                        # Small-N M=16 splits into two M=8 w8a16_decode calls via torch.cat.
                         continue
                     else:
                         self.assertIs(self.row.apply(layer, x), self.orig_row.return_value)
@@ -224,29 +222,25 @@ class TestThinkerSM120(unittest.TestCase):
         draft.alpha = Tensor(dtype="fp32")
         draft.input_quant = Tensor(dtype="fp32")
 
-        # Cold capture falls back cleanly
         self.cuda.is_current_stream_capturing.return_value = True
         self.assertIs(draft.forward(Tensor(16, 4096)), self.orig_draft_fwd.return_value)
         self.cuda.is_current_stream_capturing.return_value = False
 
-        # Eager M=16 hits w4a4_decode with b_is_transposed=False and warms capture
         out = draft.forward(Tensor(1, 16, 4096))
         self.assertEqual(out.shape, (1, 16, 12288))
         self.assertEqual(self.w4decode.call_args.kwargs, {"b_is_transposed": False})
 
-        # Warm capture hits w4a4_decode directly
         self.cuda.is_current_stream_capturing.return_value = True
         out_cap = draft.forward(Tensor(16, 4096))
         self.assertEqual(out_cap.shape, (16, 12288))
         self.cuda.is_current_stream_capturing.return_value = False
 
-        # M=17 falls back to original PackedLinear.forward
         self.assertIs(draft.forward(Tensor(17, 4096)), self.orig_draft_fwd.return_value)
         stats = get_thinker_sm120_stats(self.nvfp4)
         self.assertEqual((stats["w4a4_decode_hits"], stats["fallbacks"], stats["errors"]), (2, 2, 0))
 
-    def test_w8a16_falls_back_to_original_without_approximate_dispatch(self):
-        self.install(ORA_OPT_KERNELS="1", ORA_FP8_DUAL_PASS="1")
+    def test_w8a16_falls_back_to_original_on_unsupported_inputs(self):
+        self.install(ORA_OPT_KERNELS="1")
         layer, x = _row_layer(n=12288), Tensor(917, 4096)
         for bad in (Tensor(0, 4096), Tensor(9, 4096), Tensor(16, 4096), Tensor(64, 4096),
                     Tensor(917, 4096, dtype="fp16"), Tensor(917, 4096, contiguous=False),
@@ -275,21 +269,6 @@ class TestThinkerSM120(unittest.TestCase):
         self.orig_row.assert_called_once()
         stats = get_thinker_sm120_stats()
         self.assertEqual((stats["w8a16_decode_hits"], stats["fallbacks"], stats["errors"]), (0, 1, 1))
-
-    def test_w8a8_profile_keeps_existing_prefill_and_decode_policy(self):
-        quant = Mock(return_value=(object(), object()))
-        gemm = Mock(return_value=Tensor(917, 12288))
-        self.install(ORA_OPT_KERNELS="1", ORA_MIXED_PREFILL_W8A8="1")
-        with patch.dict(sys.modules, {
-            "sglang.kernels.ops.gemm": NS(fp8_scaled_mm=gemm),
-            "sglang.kernels.ops.quantization.fp8_kernel": NS(sglang_per_token_quant_fp8=quant),
-        }):
-            self.assertEqual(self.row.apply(_row_layer(), Tensor(917, 4096)).shape, (917, 12288))
-            self.assertIs(self.row.apply(_row_layer(), Tensor(1, 4096)), self.orig_row.return_value)
-        quant.assert_called_once()
-        gemm.assert_called_once()
-        self.w8decode.assert_not_called()
-        self.w8prefill.assert_not_called()
 
     def test_w4a4_preserves_transposed_weights_and_swizzled_scales(self):
         self.install(ORA_OPT_KERNELS="1")
@@ -382,7 +361,6 @@ class TestThinkerSM120(unittest.TestCase):
             self.assertIs(self.row.apply(layer, x), self.w8decode.return_value)
             self.assertIs(self.moq.fp4_gemm(*_packed(1)), self.w4decode.return_value)
             self.assertIs(self.moq.fp4_gemm(*_packed(917)), self.w4prefill.return_value)
-        # M=928 shares the compiled tail with 917. M=960 has a different tail.
         self.assertIs(self.moq.fp4_gemm(*_packed(928)), self.w4prefill.return_value)
         self.assertIs(self.moq.fp4_gemm(*_packed(960)), self.orig_gemm.return_value)
         self.assertIs(self.moq.fp4_gemm(*_packed(917, n=4096, k=12288)), self.orig_gemm.return_value)
@@ -502,13 +480,6 @@ class TestThinkerSM120(unittest.TestCase):
         self.assertFalse(hasattr(model, "_ora_thinker_vision"))
         self.assertEqual(self.orig_vision.call_count, 4)
 
-    def test_vision_fp8_mutual_exclusion(self):
-        with patch("ora_ora.serving.preview_hooks.install_vision") as preview:
-            self.install(ORA_VIT_FP8="1", ORA_OPT_KERNELS="1")
-            preview.assert_called_once_with(self.vision)
-        self.assertIs(self.vision.Qwen3VLMoeVisionModel.forward, self.orig_vision)
-        self.vit.assert_not_called()
-
     def test_vision_rejects_unsupported_grids_weights_and_capture(self):
         self.install()
         model, x, grid = self.visual()
@@ -546,84 +517,6 @@ class TestThinkerSM120(unittest.TestCase):
         stats = get_thinker_sm120_stats()
         self.assertEqual((stats["fallbacks"], stats["errors"], stats["vit_w16a16_hits"]), (2, 2, 0))
 
-    def test_dual_row_before_quantization_and_strict_packed_fallback(self):
-        provider = Mock(return_value=object())
-        module = self.moq
-
-        class Method:
-            quant_mode = "w4a4"
-
-            def apply(self, layer, x, bias=None):
-                return module.fp4_gemm(*_packed(x.shape[0]))
-
-        original = Method.apply
-        module.ModelOptFp4LinearMethod = Method
-        module.dual_row_fp4_apply = provider
-        self.install(**{DUAL: "1"})
-        self.install()
-        method, x = Method(), Tensor(16, 4096)
-        layer = NS(weight=Tensor(24576, 2048, dtype="u8"), pre_quant_scale=object(), input_scale_inv=object())
-        self.assertIs(method.apply(layer, x), provider.return_value)
-        provider.assert_called_once_with(layer, x)
-        self.orig_gemm.assert_not_called()
-        self.assertIs(method.apply(layer, Tensor(5, 4096)), self.w4decode.return_value)
-        self.assertIs(method.apply(layer, Tensor(917, 4096)), self.w4prefill.return_value)
-        provider.side_effect = [None, RuntimeError("unsupported")]
-        for _ in range(2):
-            self.assertIs(method.apply(layer, x), self.w4decode.return_value)
-        self.assertEqual(provider.call_count, 3)
-        stats = dispatch.get_dual_row_fp4_stats(module)
-        self.assertEqual((stats["hits"], stats["provider_errors"]), (1, 1))
-        self.assertTrue(dispatch.uninstall_dual_row_fp4_thinker_hook(module))
-        self.assertIs(Method.apply, original)
-        self.assertIs(method.apply(layer, Tensor(1, 4096)), self.w4decode.return_value)
-
-    def test_dual_row_apply_guards_and_optional_module_resolution(self):
-        original = Mock(return_value=object())
-        cls = type("Method", (), {"apply": original, "quant_mode": "w4a4"})
-        module = NS(ModelOptFp4LinearMethod=cls)
-        provider = Mock(return_value=object())
-        env = {DUAL: "1", "ORA_DUAL_ROW_FP4_APPLY_MODULE": "example.provider:linear"}
-        with patch.dict(sys.modules, {"example.provider": NS(linear=provider)}):
-            self.assertTrue(dispatch.install_dual_row_fp4_thinker_hook(module, env=env))
-        method = cls()
-        layer, x = NS(weight=Tensor(4096, 6144, dtype="u8")), Tensor(16, 12288)
-        self.assertIs(method.apply(layer=layer, x=x), provider.return_value)
-        for bad in (Tensor(16, 12288, dtype="fp16"), Tensor(16, 6144), Tensor(2, 8, 12288), _packed(16)[:2]):
-            self.assertIs(method.apply(layer, bad), original.return_value)
-        self.assertIs(method.apply(layer, x, object()), original.return_value)
-        method.quant_mode = "w4a16"
-        self.assertIs(method.apply(layer, x), original.return_value)
-        provider.assert_called_once_with(layer, x)
-        self.assertTrue(dispatch.uninstall_dual_row_fp4_thinker_hook(module))
-        self.assertIs(cls.apply, original)
-
-    def test_both_dual_row_providers_chain_and_uninstall_together(self):
-        module, packed = self.moq, _packed(16)
-
-        class Method:
-            def apply(self, layer, x, bias=None):
-                return module.fp4_gemm(*packed)
-
-        original = Method.apply
-        module.ModelOptFp4LinearMethod = Method
-        raw, gemm = Mock(return_value=None), Mock(return_value=object())
-        self.assertTrue(dispatch.install_dual_row_fp4_thinker_hook(
-            module, provider_fn=gemm, apply_provider_fn=raw, env={DUAL: "1"}
-        ))
-        layer, x = NS(weight=packed[1].T), Tensor(16, 4096)
-        self.assertIs(Method().apply(layer, x), gemm.return_value)
-        raw.return_value = object()
-        self.assertIs(Method().apply(layer, x), raw.return_value)
-        gemm.assert_called_once_with(*packed)
-        self.orig_gemm.assert_not_called()
-        with patch.object(Method, "apply"):
-            self.assertFalse(dispatch.uninstall_dual_row_fp4_thinker_hook(module))
-            self.assertIs(module.fp4_gemm, module._ora_dual_row_fp4_hook)
-        self.assertTrue(dispatch.uninstall_dual_row_fp4_thinker_hook(module))
-        self.assertIs(Method.apply, original)
-        self.assertIs(module.fp4_gemm, self.orig_gemm)
-
 
 @patch.dict(os.environ, {}, clear=True)
 class TestThinkerConfig(unittest.TestCase):
@@ -648,7 +541,7 @@ class TestThinkerConfig(unittest.TestCase):
 
     def test_shell_opt_in_is_scoped_to_thinker(self):
         os.environ[FLAG] = "1"
-        for name in ("pair_2gpu_nvfp4", "pair_2gpu_oh_my_gah_nvfp4", "single_gpu_actor_nvfp4"):
+        for name in ("pair_2gpu_nvfp4", "single_gpu_actor_nvfp4"):
             cfg = load_deployment_config(Path(__file__).resolve().parents[1] / "configs" / f"{name}.yaml")
             plan = cfg.build_launch_plan(runtime_profile="oh-my-gah")
             self.assertNotIn(FLAG, _merge_role_env(plan["actor"]["env"]))

@@ -201,5 +201,51 @@ class TestBoundedWaitCoordinator(unittest.TestCase):
         asyncio.run(_run_pure_async())
 
 
+class TestRecovery(unittest.IsolatedAsyncioTestCase):
+    def test_native_and_independent_inclusive_thresholds(self) -> None:
+        default = BoundedWaitCoordinator()
+        self.assertFalse(default.should_replan(curr_chunk=284, guard_fires=200))
+        self.assertTrue(default.should_replan(curr_chunk=1, want_think=True))
+        idle = BoundedWaitCoordinator(CoordinatorConfig(max_idle_chunks=10))
+        self.assertFalse(idle.should_replan(curr_chunk=9, guard_fires=300))
+        self.assertTrue(idle.should_replan(curr_chunk=10))
+        self.assertTrue(idle.should_replan(curr_chunk=11))
+        guard = BoundedWaitCoordinator(CoordinatorConfig(guard_fire_replan_thresh=3))
+        for chunk, total in enumerate((0, 2, 2, None, 2)):
+            self.assertFalse(guard.should_replan(curr_chunk=chunk, guard_fires=total))
+        self.assertTrue(guard.should_replan(curr_chunk=5, guard_fires=3))
+
+    async def test_dispatch_rearms_and_pending_plan_cannot_be_overwritten(self) -> None:
+        coord = BoundedWaitCoordinator(CoordinatorConfig(max_idle_chunks=4, guard_fire_replan_thresh=2))
+        state = [0.0, 0.0]
+        kwargs = {"session_id": "ep", "trigger_state": state, "think_fn": lambda _: asyncio.sleep(0, result="plan")}
+        await coord.dispatch_opening_sync0(**kwargs)
+        self.assertTrue(coord.should_replan(curr_chunk=2, guard_fires=2))
+        outcome, injection = await coord.dispatch_mid_episode(trigger_chunk=2, gdn_payload=None, **kwargs)
+        self.assertEqual(outcome.wait_mode, "pure_async")
+        self.assertIsNone(injection)
+        self.assertFalse(coord.should_replan(curr_chunk=3, want_think=True))
+        await coord._inflight_task
+        self.assertFalse(coord.should_replan(curr_chunk=6, guard_fires=4))
+        self.assertIsNone(coord.poll_pending_prefill(curr_chunk=6, curr_state=[0.5, 0.0], prev_state=state))
+        self.assertFalse(coord.should_replan(curr_chunk=7, guard_fires=5))
+        self.assertEqual(coord.poll_pending_prefill(curr_chunk=7, curr_state=state).text, "plan")
+        self.assertFalse(coord.should_replan(curr_chunk=10, guard_fires=6))
+        self.assertTrue(coord.should_replan(curr_chunk=11, guard_fires=6))
+        self.assertTrue(coord.should_replan(curr_chunk=11, guard_fires=7))
+
+    async def test_native_dispatch_resets_both_counters_and_new_episode_starts_cold(self) -> None:
+        coord = BoundedWaitCoordinator(CoordinatorConfig(w_wait_ms=100, max_idle_chunks=5, guard_fire_replan_thresh=2))
+        kwargs = {"session_id": "ep", "trigger_state": [0.0], "think_fn": lambda _: asyncio.sleep(0, result="plan")}
+        self.assertTrue(coord.should_replan(curr_chunk=3, guard_fires=1, want_think=True))
+        _, injection = await coord.dispatch_mid_episode(trigger_chunk=3, gdn_payload=None, **kwargs)
+        self.assertIsNotNone(injection)
+        self.assertFalse(coord.should_replan(curr_chunk=7, guard_fires=2))
+        self.assertTrue(coord.should_replan(curr_chunk=7, guard_fires=3))
+        await coord.dispatch_opening_sync0(**kwargs)
+        self.assertFalse(coord.should_replan(curr_chunk=1, guard_fires=1))
+        self.assertTrue(coord.should_replan(curr_chunk=2, guard_fires=2))
+
+
 if __name__ == "__main__":
     unittest.main()

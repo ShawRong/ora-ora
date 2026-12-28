@@ -8,14 +8,12 @@ Ora-Ora decouples high-frequency motor action generation (**Actor**) from slow c
 
 ## 1. Deployment Topologies
 
-- **Flagship 2-GPU `1+1` ([`pair_2gpu_oh_my_gah_nvfp4.yaml`](../configs/pair_2gpu_oh_my_gah_nvfp4.yaml)):**
-  GPU 0 runs [`DirectActor`](../ora_ora/serving/direct_actor_runtime.py) (strict lossless `W8A16` default; opt-in `W8A8` via `--fast-w8a8-prefill`), and GPU 1 runs the SGLang `Thinker + DFlash2` service (with opt-in `ORA_THINKER_SM120_KERNELS=1` and `VisionPeer` ViT offload).
-- **Hetero-Precision 2-GPU `1+1` ([`pair_2gpu_mixed_nvfp4_fp8.yaml`](../configs/pair_2gpu_mixed_nvfp4_fp8.yaml)):**
-  NVFP4 and FP8 share the exact same 24-layer GDN snapshot byte layout (`51,511,296` bytes), so GPU 0 can run an NVFP4 SGLang or `DirectActor` (`--profile oh-my-gah --actor-runner direct_actor`) paired with an FP8 Thinker on GPU 1.
-- **Standard SGLang 2-GPU `1+1` ([`pair_2gpu_nvfp4.yaml`](../configs/pair_2gpu_nvfp4.yaml)):**
-  Both roles run on SGLang under `--profile ordinary` with lossless `W8A16` and target-verified `TemporalRepeat`.
+- **Flagship 2-GPU `1+1` ([`pair_2gpu_nvfp4.yaml`](../configs/pair_2gpu_nvfp4.yaml)):**
+  Under `--profile oh-my-gah`, GPU 0 automatically runs [`DirectActor`](../ora_ora/serving/direct_actor_runtime.py) (strict lossless `W8A16`), and GPU 1 runs the SGLang `Thinker + DFlash2` service (with opt-in `ORA_THINKER_SM120_KERNELS=1` and `VisionPeer` ViT offload). Under `--profile ordinary` (or `--actor-runner sglang`), both roles run on SGLang with lossless `W8A16` and target-verified `TemporalRepeat`.
 - **Single-GPU Shared-Weight `1+1` + Attached `DFlashWorkerV2` ([`single_gpu_shared_1plus1_nvfp4.yaml`](../configs/single_gpu_shared_1plus1_nvfp4.yaml)):**
   [`SingleGpuDualRole`](../ora_ora/serving/single_gpu_dual_role.py) keeps one copy of native `policy-nvfp4` weights on a single 32 GB GPU with separate Actor/Thinker KV/GDN slots, strict `W8A16` deadline-aware slack interleaving (`deadline_margin_ms`, `prefill_budget_ms`, `dflash_step_budget_ms`), `42 µs` in-VRAM D2D state copies, and optional native SGLang `DFlashWorkerV2` attached directly onto the shared `TpModelWorker` (**`418.3 tok/s`** Thinker at `11.83 ms/step`, **`16.11 GiB`** runtime / **`20.02 GiB`** combined with MuJoCo EGL).
+- **Single-GPU Actor-Only ([`single_gpu_actor_nvfp4.yaml`](../configs/single_gpu_actor_nvfp4.yaml)):**
+  Serves a single action-only Actor on 1× GPU (`DirectActor` under `--profile oh-my-gah`, or SGLang under `--profile ordinary`).
 - **Multi-Robot `1+N` Fleet ([`fleet_1plus2_nvfp4.yaml`](../configs/fleet_1plus2_nvfp4.yaml)):**
   [`MultiActorHub`](../ora_ora/coordinator/multi_actor_hub.py) multiplexes private per-robot Actor sessions against one serialized Thinker over `pinned_shm`.
 
@@ -24,7 +22,7 @@ Ora-Ora decouples high-frequency motor action generation (**Actor**) from slow c
 1. **Opening Sync-0:** At episode start, the coordinator waits once for the Thinker’s opening plan (`sync_opening_think: true`) and injects it into the Actor (`max_text_tokens: 2048`).
 2. **In-Graph Route Signal & Bounded Idle Recovery:** On every action turn, `DirectActor` computes `server.p_think`, `server.want_think`, and `server.action_entropy_h0` directly inside the persistent CUDA Graph (`~5 µs`). In v0.5.0, [`BoundedWaitCoordinator`](../ora_ora/coordinator/bounded_wait.py) also supports `max_idle_chunks` and `guard_fire_replan_thresh` to recover cleanly if the native signal stays quiet.
 3. **O(1) Live GDN Export & Async Replan:** When replanning triggers, the Actor exports its live 24-layer GDN state (`51.51 MB`) into the pinned shared-memory ring (`~0.39 ms` in live `abc-sim`), and the Thinker imports the matching sequence (`~1.43 ms`) before generating the next plan.
-4. **Bounded Wait, Staleness Gate & Adaptive Speed:** [`BoundedWaitCoordinator`](../ora_ora/coordinator/bounded_wait.py) bounds mid-episode waiting (`w_wait_ms: 0.0` = pure async, `0.0 ms` mid-episode think stall), [`StalenessPhaseGate`](../ora_ora/coordinator/phase_gate.py) validates late plans against elapsed chunks and joint motion before injection, and the opt-in [`AdaptiveSpeedController`](../ora_ora/coordinator/adaptive_speed.py) modulates chunk playback speed using action entropy, `p_think`, gripper motion deltas, and post-injection cooldowns while reporting joint jerk metrics.
+4. **Bounded Wait & Staleness Gate:** [`BoundedWaitCoordinator`](../ora_ora/coordinator/bounded_wait.py) bounds mid-episode waiting (`w_wait_ms: 0.0` = pure async, `0.0 ms` mid-episode think stall), and [`StalenessPhaseGate`](../ora_ora/coordinator/phase_gate.py) validates late plans against elapsed chunks and joint motion before injection.
 
 ## 3. DirectActor Prefix-Invariant Graph, Speculative Decoding & Anti-Stall
 

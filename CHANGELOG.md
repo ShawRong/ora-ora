@@ -3,7 +3,7 @@
 ## v0.5.0 (2026-12-28)
 
 ### Highlights
-- **100% Native `policy-nvfp4 + dflash2-nvfp4` Precision:** Preserves 64 W4A4 MLPs + 88 strict W8A16 Attn/GDN + BF16 ViT + BF16 `lm_head` across both 2-GPU and 1-GPU shared deployments.
+- **100% Native `policy-nvfp4 + dflash2-nvfp4` Precision:** Preserves 64 W4A4 MLPs + 88 strict W8A16 Attn/GDN + BF16 ViT + BF16 `lm_head` across both 2-GPU and 1-GPU shared deployments, with obsolete legacy FP8/W8A8 experiments removed.
 - **2-GPU Full-Blood Runtime (`1× Thinker + 1× DirectActor`):**
   - `2.0×` realtime (`60 Hz` target): **`12/12 (100.0%: 8/8 canon + 4/4 puzzles)`** vs Official TRT-LLM NVFP4 `11/12 (91.7%)`; **`42.49 Hz`**, Actor P50/P95 **`49.64 / 55.04 ms`**, **`0.0 ms`** mid-episode stall, **`17.4%`** underflows vs `98.7%` (`5.7×` fewer).
   - `1.5×` realtime (`45 Hz` target): **`12/12 (100.0%: 8/8 canon + 4/4 puzzles)`** vs Official TRT-LLM NVFP4 `10/12 (83.3%)`; **`34.74 Hz`**, Actor P50/P95 **`49.82 / 54.14 ms`**, **`0.0 ms`** stall, **`10.2%`** underflows vs `98.4%` (`9.7×` fewer).
@@ -18,11 +18,11 @@
   - Prefix-invariant `DirectActor` CUDA graph reuse across replans + `BoundedWaitCoordinator` idle/guard-fire triggers (`max_idle_chunks`, `guard_fire_replan_thresh`).
   - Opt-in `VisionPeer` GPU-to-GPU ViT offload + SGLang idle scheduler GIL yield fix.
   - `DirectShm` multi-episode server-scoped ring lifecycle fix.
-  - Opt-in entropy & contact-aware [`AdaptiveSpeedController`](ora_ora/coordinator/adaptive_speed.py) with jerk metrics (`thinkbrake_2.0`: `17.39 s` P50 TTS).
+  - Streamlined 4-config NVFP4 deployment surface (`pair_2gpu_nvfp4.yaml`, `single_gpu_shared_1plus1_nvfp4.yaml`, `single_gpu_actor_nvfp4.yaml`, `fleet_1plus2_nvfp4.yaml`).
 
 ## v0.4.0 (2026-12-27)
 
-- **Strict Lossless `W8A16` Flagship Default + 9 SM120 Kernels:** Matches Official `TensorRT-LLM NVFP4` **`26/30 (86.7%)`** on canonical 30-episode `1.0×` `abc-sim` at **`1.80×`** speed (`54.17 ms` Server P50, `49.71 ms` Paced `20.11 Hz`) with **`0.0 ms`** mid-episode stall and `153/153` pinned-SHM GDN transfers.
+- **Strict Lossless `W8A16` Flagship Default + SM120 Kernels:** Matches Official `TensorRT-LLM NVFP4` **`26/30 (86.7%)`** on canonical 30-episode `1.0×` `abc-sim` at **`1.80×`** speed (`54.17 ms` Server P50, `49.71 ms` Paced `20.11 Hz`) with **`0.0 ms`** mid-episode stall and `153/153` pinned-SHM GDN transfers.
 - **Zero-Copy `DirectShmClient`, `SingleGpuDualRole` & `1+2` `MultiActorHub` Fleet:** Added `0.195 ms` SHM observation transport, single-GPU shared-weight `1+1`, and `1+2` multi-robot serving (`7.13 Hz` aggregate, `14/14` snapshots).
 
 See [docs/RESULTS.md](docs/RESULTS.md) for complete benchmarks and kernel verification details.

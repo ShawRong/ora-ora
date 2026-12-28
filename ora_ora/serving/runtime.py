@@ -24,7 +24,7 @@ class ServingRuntimeReport:
     overlay_installed: bool
     supports_role_split_flags: bool
     gdn_ring_overlay_available: bool
-    sm120_dispatch_overlay_available: bool
+    thinker_sm120_overlay_available: bool
     missing_items: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -71,7 +71,7 @@ def inspect_serving_runtime(
 
     overlay_installed = serve_has_marker and sc_has_marker
     gdn_ring_ok = _has_optional_module("ora_ora.serving.gdn_transport_ring")
-    sm120_disp_ok = _has_optional_module("ora_ora.serving.sm120_static_dispatch")
+    thinker_sm120_ok = _has_optional_module("ora_ora.serving.thinker_sm120")
 
     missing: list[str] = []
     warnings: list[str] = []
@@ -101,8 +101,8 @@ def inspect_serving_runtime(
 
     if not gdn_ring_ok:
         warnings.append("CUDA host-pinned GDN ring overlay (`ora_ora.serving.gdn_transport_ring`) not installed yet.")
-    if not sm120_disp_ok:
-        warnings.append("SM120 static kernel dispatch overlay (`ora_ora.serving.sm120_static_dispatch`) not installed yet.")
+    if not thinker_sm120_ok:
+        warnings.append("SM120 Thinker kernel overlay (`ora_ora.serving.thinker_sm120`) not installed yet.")
     if os.name != "posix":
         warnings.append("Live GPU serving targets Linux x86_64 with CUDA 13.0+.")
 
@@ -114,7 +114,7 @@ def inspect_serving_runtime(
         overlay_installed=overlay_installed,
         supports_role_split_flags=supports_role_split,
         gdn_ring_overlay_available=gdn_ring_ok,
-        sm120_dispatch_overlay_available=sm120_disp_ok,
+        thinker_sm120_overlay_available=thinker_sm120_ok,
         missing_items=missing,
         warnings=warnings,
     )

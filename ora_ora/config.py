@@ -31,12 +31,6 @@ except ImportError:
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
 ACTOR_RUNNERS = ("sglang", "direct_actor")
-PREVIEW_KERNELS = ("vit_fp8", "fused_norm_nvfp4", "fp8_dual_pass")
-_PREVIEW_DEFAULTS: dict[str, bool] = {
-    "vit_fp8": False,
-    "fused_norm_nvfp4": True,
-    "fp8_dual_pass": True,
-}
 RUNTIME_PROFILES = ("ordinary", "oh-my-gah")
 
 PRECISION_DEFAULTS: dict[str, dict[str, str]] = {
@@ -67,7 +61,6 @@ _METADATA_KEYS = {"name", "profile", "target_arch"}
 _ALLOWED_TOP_KEYS = _METADATA_KEYS | {"actor", "thinker", "gdn_bridge", "coordinator", "fleet"}
 _ALLOWED_ACTOR_KEYS = {
     "runner_mode",
-    *PREVIEW_KERNELS,
     "gpu_id",
     "host",
     "port",
@@ -89,7 +82,6 @@ _ALLOWED_ACTOR_KEYS = {
     "opt_kernels",
     "fsq_decode_gpu",
     "fast_host_pipe",
-    "mixed_prefill_w8a8",
     "vision_peer_socket",
     "vision_peer_deadline_ms",
     "target_rooted_verify",
@@ -98,7 +90,6 @@ _ALLOWED_ACTOR_KEYS = {
     "mtp_drafter",
 }
 _ALLOWED_THINKER_KEYS = {
-    *PREVIEW_KERNELS,
     "enabled",
     "gpu_id",
     "host",
@@ -117,7 +108,6 @@ _ALLOWED_THINKER_KEYS = {
     "vision_attention",
     "vision_graph",
     "opt_kernels",
-    "dual_row_fp4",
     "sm120_kernels",
 }
 _ALLOWED_MTP_KEYS = {"enabled", "checkpoint", "short_block_size"}
@@ -270,12 +260,8 @@ class ActorRoleConfig:
     opt_kernels: bool = True
     fsq_decode_gpu: bool = False
     fast_host_pipe: bool = True
-    mixed_prefill_w8a8: bool = False
     mtp_drafter: MtpDrafterConfig = field(default_factory=MtpDrafterConfig)
-    runner_mode: str = "sglang"
-    vit_fp8: bool = False
-    fused_norm_nvfp4: bool = True
-    fp8_dual_pass: bool = True
+    runner_mode: str = "auto"
     vision_peer_socket: str | None = None
     vision_peer_deadline_ms: float = DEFAULT_VISION_PEER_DEADLINE_MS
     target_rooted_verify: bool = False
@@ -286,14 +272,17 @@ class ActorRoleConfig:
     def temporal_repeat(self) -> bool:
         return self.mtp_drafter.enabled and is_temporal_repeat(self.mtp_drafter.checkpoint)
 
-    @property
-    def actor_dflash2(self) -> str:
+    def actor_dflash2_for(self, runner_mode: str) -> str:
         # Resolve after CLI overrides so changing runner, policy or drafter never leaves a stale path.
-        if self.runner_mode == "direct_actor":
+        if runner_mode == "direct_actor":
             return ""
         if self.temporal_repeat and not self.dflash2_checkpoint:
             return str(Path(self.checkpoint).parent / PRECISION_DEFAULTS[self.precision]["dflash2_subdir"])
         return self.dflash2_checkpoint
+
+    @property
+    def actor_dflash2(self) -> str:
+        return self.actor_dflash2_for(self.runner_mode)
 
 
 @dataclass
@@ -316,11 +305,7 @@ class ThinkerRoleConfig:
     vision_attention: str = "fa4"
     vision_graph: bool = True
     opt_kernels: bool = True
-    vit_fp8: bool = False
-    fused_norm_nvfp4: bool = True
-    fp8_dual_pass: bool = True
     max_text_tokens: int | None = None
-    dual_row_fp4: bool = False
     sm120_kernels: bool = False
 
 
@@ -345,13 +330,9 @@ def _serving_pythonpath(serve_script: str, preview: bool) -> str:
     return os.pathsep.join(map(str, paths))
 
 
-def _profile_notice(preview: bool, w8a8: bool) -> str | None:
+def _profile_notice(preview: bool) -> str | None:
     if preview:
-        if w8a8:
-            return "oh-my-gah preview with opt-in W8A8 prefill. Outputs may differ from lossless W8A16."
-        return "oh-my-gah preview uses strict lossless W8A16 prefill (9 SM120 kernels)."
-    if w8a8:
-        return "ordinary with W8A8 prefill override. Outputs may differ from lossless W8A16."
+        return "oh-my-gah SM120 profile uses strict lossless W8A16 prefill."
     return None
 
 
@@ -373,24 +354,18 @@ class SharedWorkerDeployment:
             raise ValueError("shared_worker requires P2_single_gpu_shared on sm_120a")
 
     def build_launch_plan(
-        self, *, runtime_profile: str = "ordinary", fast_w8a8_prefill: bool | None = None,
+        self, *, runtime_profile: str = "ordinary",
         ora_serve_script: str = "serving/sglang/serve.py",
     ) -> dict[str, Any]:
-        from dataclasses import replace as _dc_replace
-
         self.validate()
-        worker = (
-            _dc_replace(self.shared_worker, fast_w8a8_prefill=bool(fast_w8a8_prefill))
-            if fast_w8a8_prefill is not None
-            else self.shared_worker
-        )
+        worker = self.shared_worker
         actor = worker.actor_config()
         if runtime_profile != actor.profile:
             raise ValueError("SingleGpuDualRole requires --profile oh-my-gah")
         return {
             "name": self.name, "profile": self.profile, "target_arch": self.target_arch,
             "runtime_profile": runtime_profile, "deployment_mode": "single_gpu_shared_1plus1",
-            "profile_notice": _profile_notice(preview=True, w8a8=actor.w8a8),
+            "profile_notice": _profile_notice(preview=True),
             "deployment_notice": "Use SingleGpuDualRole with DualRoleConfig in your Python control loop.",
             "gpu_topology": {"required_gpus": 1, "colocated_single_gpu": True,
                              "serialized_startup_required": False, "min_vram_gb_per_gpu": 32,
@@ -463,7 +438,7 @@ class DeploymentConfig:
     def validate(self) -> dict[str, Any]:
         if self.fleet is not None:
             self._validate_fleet()
-        if self.actor.runner_mode not in ACTOR_RUNNERS:
+        if self.actor.runner_mode not in ("auto", *ACTOR_RUNNERS):
             raise ValueError(f"Invalid actor.runner_mode={self.actor.runner_mode!r}")
         validate_peer_deadline(self.actor.vision_peer_deadline_ms)
         for name in ("target_rooted_verify", "prefix_invariant_graph"):
@@ -475,9 +450,8 @@ class DeploymentConfig:
             raise ValueError(f"Invalid actor.precision={self.actor.precision!r}")
         if self.thinker.precision not in VALID_PRECISIONS:
             raise ValueError(f"Invalid thinker.precision={self.thinker.precision!r}")
-        for name in ("dual_row_fp4", "sm120_kernels"):
-            if not isinstance(getattr(self.thinker, name), bool):
-                raise ValueError(f"thinker.{name} must be a boolean")
+        if not isinstance(self.thinker.sm120_kernels, bool):
+            raise ValueError("thinker.sm120_kernels must be a boolean")
         if self.gdn_bridge.transport not in VALID_TRANSPORTS:
             raise ValueError(f"Invalid gdn_bridge.transport={self.gdn_bridge.transport!r}")
         if self.gdn_bridge.gdn_mode not in ("correct", "off"):
@@ -520,7 +494,7 @@ class DeploymentConfig:
         limit = fleet.get("max_pending_per_robot")
         if fleet.get("dispatch") != "deadline_fifo" or type(limit) is not int or limit != 1:
             raise ValueError("MultiActorHub requires deadline_fifo and one pending plan per robot")
-        if not self.thinker.enabled or self.actor.runner_mode != "sglang" or (
+        if not self.thinker.enabled or self.actor.runner_mode == "direct_actor" or (
             self.actor.max_clients is not None and self.actor.max_clients < len(ids)
         ):
             raise ValueError("Fleet requires a Thinker and an SGLang Actor with capacity for every robot")
@@ -594,9 +568,24 @@ class DeploymentConfig:
             model_dir=model_dir,
         )
 
-    def configured_checkpoints(self) -> list[str]:
+    def resolve_runner_mode(self, runtime_profile: str = "ordinary") -> str:
+        if self.actor.runner_mode != "auto":
+            return self.actor.runner_mode
+        if (
+            runtime_profile == "oh-my-gah"
+            and self.actor.precision == "nvfp4"
+            and self.actor.action_only
+            and self.actor.max_clients in (None, 1)
+            and (not self.actor.mtp_drafter.enabled or self.actor.temporal_repeat)
+            and (not self.thinker.enabled or self.gdn_bridge.gdn_mode == "off" or self.gdn_bridge.transport == "pinned_shm")
+        ):
+            return "direct_actor"
+        return "sglang"
+
+    def configured_checkpoints(self, runtime_profile: str = "ordinary") -> list[str]:
+        runner = self.resolve_runner_mode(runtime_profile)
         ckpts = [self.actor.checkpoint]
-        if verifier := self.actor.actor_dflash2:
+        if verifier := self.actor.actor_dflash2_for(runner):
             ckpts.append(verifier)
         if self.actor.mtp_drafter.enabled and not self.actor.temporal_repeat:
             ckpts.append(self.actor.mtp_drafter.checkpoint)
@@ -629,7 +618,6 @@ class DeploymentConfig:
         ora_serve_script: str = "serving/sglang/serve.py",
         python_executable: str | None = None,
         runtime_profile: str = "ordinary",
-        fast_w8a8_prefill: bool | None = None,
         action_top_k: int | None = None,
     ) -> dict[str, Any]:
         """Build portable environment + launch commands matching upstream `amazon-far/Ora` `serve.py`."""
@@ -639,7 +627,8 @@ class DeploymentConfig:
         if runtime_profile == "ordinary":
             self._validate_ordinary_weights()
         preview = runtime_profile == "oh-my-gah"
-        direct = self.actor.runner_mode == "direct_actor"
+        effective_runner = self.resolve_runner_mode(runtime_profile)
+        direct = effective_runner == "direct_actor"
         if action_top_k is not None and (not direct or type(action_top_k) is not int or action_top_k < 0):
             raise ValueError("--action-top-k requires direct_actor and a non-negative integer")
         if direct:
@@ -649,16 +638,7 @@ class DeploymentConfig:
                 raise ValueError("direct_actor supports one client and only the temporal_repeat drafter")
             if self.thinker.enabled and self.gdn_bridge.gdn_mode != "off" and self.gdn_bridge.transport != "pinned_shm":
                 raise ValueError("direct_actor requires pinned_shm for live GDN transfer")
-        w8a8 = (bool(self.actor.mixed_prefill_w8a8) if preview else False) if fast_w8a8_prefill is None else bool(fast_w8a8_prefill)
-        profile_env = {
-            "ORA_PROFILE": runtime_profile,
-            "ORA_MIXED_PREFILL_W8A8": "1" if w8a8 else "0",
-        }
-        # The launcher inherits the parent environment in both workers. Scope a shell
-        # opt-in to the NVFP4 Thinker, leaving ordinary launch plans unchanged.
-        inherited_dual_row = os.environ.get("ORA_THINKER_DUAL_ROW_FP4") == "1"
-        if inherited_dual_row:
-            profile_env["ORA_THINKER_DUAL_ROW_FP4"] = "0"
+        profile_env = {"ORA_PROFILE": runtime_profile}
         py_bin = python_executable or sys.executable
         cross_gpu_gdn = self.thinker.enabled and self.gdn_bridge.gdn_mode != "off"
         base_pythonpath = _serving_pythonpath(ora_serve_script, preview)
@@ -685,7 +665,7 @@ class DeploymentConfig:
             actor_env["ORA_GDN_EXPORT_MODE"] = self.gdn_bridge.export_mode
             actor_env["ORA_GDN_RING_SLOTS"] = str(self.gdn_bridge.ring_slots)
             actor_env["ORA_GDN_VERIFY_CHECKSUM"] = "1" if self.gdn_bridge.verify_checksum else "0"
-        actor_dflash2 = self.actor.actor_dflash2
+        actor_dflash2 = self.actor.actor_dflash2_for(effective_runner)
         if self.actor.precision == "nvfp4":
             actor_env["PLAYGROUND_PRECISION"] = "mixed"
             actor_env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = self.actor.external_model_package
@@ -762,7 +742,7 @@ class DeploymentConfig:
             "name": self.name,
             "profile": self.profile,
             "runtime_profile": runtime_profile,
-            "profile_notice": _profile_notice(preview, w8a8),
+            "profile_notice": _profile_notice(preview),
             "target_arch": self.target_arch,
             "deployment_mode": (
                 "colocated_1gpu_1plus1"
@@ -799,6 +779,7 @@ class DeploymentConfig:
             "actor": {
                 "ws_url": f"ws://{self.actor.host}:{self.actor.port}/",
                 "gpu_id": self.actor.gpu_id,
+                "runner_mode": effective_runner,
                 "precision": self.actor.precision,
                 "dflash2_checkpoint": actor_dflash2,
                 "mem_fraction_static": self.actor.mem_fraction_static,
@@ -833,8 +814,6 @@ class DeploymentConfig:
                 thinker_env["ORA_VISION_PEER_SOCKET"] = actor_env["ORA_VISION_PEER_SOCKET"]
                 thinker_env["ORA_VISION_PEER_SERVER"] = "1"
             if self.thinker.precision == "nvfp4":
-                if self.thinker.dual_row_fp4 or inherited_dual_row:
-                    thinker_env["ORA_THINKER_DUAL_ROW_FP4"] = "1"
                 thinker_env["PLAYGROUND_PRECISION"] = "mixed"
                 thinker_env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = self.thinker.external_model_package
                 thinker_env["SGLANG_DISABLE_SILU_FP4_QUANT_FUSION"] = "1"
@@ -888,13 +867,6 @@ class DeploymentConfig:
             plan["gdn_bridge"]["shm_root"] = self.gdn_bridge.shm_root
             plan["coordinator"]["class"] = "ora_ora.coordinator.MultiActorHub"
             plan["deployment_notice"] = "Drive the Actor sessions and serialized Thinker with MultiActorHub."
-        if preview:
-            plan["actor"]["runner_mode"] = self.actor.runner_mode
-            for key, role in (("actor", self.actor), ("thinker", self.thinker)):
-                if plan[key]:
-                    for flag in PREVIEW_KERNELS:
-                        enabled = role.opt_kernels and getattr(role, flag) and self.target_arch == "sm_120a"
-                        plan[key]["env"]["ORA_" + flag.upper()] = "1" if enabled else "0"
         return plan
 
 
@@ -942,14 +914,8 @@ def load_deployment_config(
             "gdn_bridge.gdn_mode parsed as boolean; quote \"off\" in YAML to ensure PyYAML parity."
         )
 
-    for role in (act_d, thk_d):
-        for flag in PREVIEW_KERNELS:
-            if flag in role and not isinstance(role[flag], bool):
-                raise ValueError(f"{flag} must be a boolean")
-
     actor_cfg = ActorRoleConfig(
-        runner_mode=act_d.get("runner_mode", "sglang"),
-        **{flag: act_d.get(flag, _PREVIEW_DEFAULTS[flag]) for flag in PREVIEW_KERNELS},
+        runner_mode=act_d.get("runner_mode", "auto"),
         gpu_id=int(act_d.get("gpu_id", 0)),
         host=str(act_d.get("host", "127.0.0.1")),
         port=int(act_d.get("port", 18060)),
@@ -977,7 +943,6 @@ def load_deployment_config(
         opt_kernels=bool(act_d.get("opt_kernels", True)),
         fsq_decode_gpu=bool(act_d.get("fsq_decode_gpu", False)),
         fast_host_pipe=bool(act_d.get("fast_host_pipe", True)),
-        mixed_prefill_w8a8=bool(act_d.get("mixed_prefill_w8a8", False)),
         vision_peer_socket=act_d.get("vision_peer_socket") or None,
         vision_peer_deadline_ms=float(act_d.get("vision_peer_deadline_ms", DEFAULT_VISION_PEER_DEADLINE_MS)),
         target_rooted_verify=act_d.get("target_rooted_verify", False),
@@ -992,9 +957,7 @@ def load_deployment_config(
 
     thinker_cfg = ThinkerRoleConfig(
         max_text_tokens=thk_d.get("max_text_tokens"),
-        dual_row_fp4=thk_d.get("dual_row_fp4", False),
         sm120_kernels=thk_d.get("sm120_kernels", False),
-        **{flag: thk_d.get(flag, _PREVIEW_DEFAULTS[flag]) for flag in PREVIEW_KERNELS},
         enabled=bool(thk_d.get("enabled", True)),
         gpu_id=int(thk_d.get("gpu_id", 1)),
         host=str(thk_d.get("host", "127.0.0.1")),

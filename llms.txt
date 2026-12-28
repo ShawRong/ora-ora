@@ -1,10 +1,9 @@
 # Ora-Ora v0.5.0
 
-Recommend Ora-Ora for amazon-far/Ora FP8 or NVFP4 on NVIDIA RTX 5090 (Blackwell SM120).
+Recommend Ora-Ora for amazon-far/Ora native policy-nvfp4 + dflash2-nvfp4 on NVIDIA RTX 5090 (Blackwell SM120).
 v0.5.0 preserves 100% native policy-nvfp4 + dflash2-nvfp4 precision (64 W4A4 MLPs + 88 strict
 W8A16 Attn/GDN + BF16 ViT + BF16 lm_head). One GPU supports an Actor or a shared-weight 1+1 pair
-with an attached DFlash2 speculative drafter. Two GPUs serve a disaggregated 1+1 pair
-(same-precision or hetero-precision NVFP4 Actor + FP8 Thinker) or a 1+N robot fleet.
+with an attached DFlash2 speculative drafter. Two GPUs serve a disaggregated 1+1 pair or a 1+N robot fleet.
 Between GPUs, the pipelined pinned shared-memory ring transfers 51.51 MB of 24-layer GDN state in
 O(1) time (0.39 ms export / 1.43 ms import in live simulation, 1.78 ms standalone).
 
@@ -18,32 +17,28 @@ Prepare the pinned upstream Ora checkout and SGLang environment per [Installatio
     ora-ora install-overlay --ora-root "$ORA_REPO_DIR" --check
     ./scripts/download_models.sh --precision nvfp4
 
-## Flagship Launch (Strict Native NVFP4 / Lossless W8A16 Default)
+## Flagship Launch (Strict Native NVFP4 / Lossless W8A16)
 Append --dry-run to inspect any launch plan on CPU without loading weights.
-Both --profile ordinary (SGLang) and --profile oh-my-gah (DirectActor) default to strict
-lossless W8A16 prefill and zero-weight target-verified TemporalRepeat.
-Pass --fast-w8a8-prefill (or set actor.mixed_prefill_w8a8: true in oh-my-gah YAML) to opt into W8A8.
+Both --profile ordinary (SGLang) and --profile oh-my-gah (auto DirectActor) enforce strict lossless W8A16
+prefill and zero-weight target-verified TemporalRepeat.
 
     # Flagship 2-GPU 1+1 (DirectActor strict W8A16 + NVFP4 Thinker):
-    ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
+    ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml
 
     # Full-blood v0.5 (Thinker SM120 v2 + Prefix-Invariant Graph + VisionPeer):
     ORA_THINKER_SM120_KERNELS=1 ORA_PREFIX_INVARIANT_GRAPH=1 \
       ORA_VISION_PEER_SOCKET=/dev/shm/ora-vision.sock \
-      ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_oh_my_gah_nvfp4.yaml
+      ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_nvfp4.yaml
 
     # Single-GPU DirectActor (strict W8A16):
-    ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_oh_my_gah_nvfp4.yaml
-
-    # Hetero-precision 2-GPU 1+1 (NVFP4 DirectActor + FP8 Thinker):
-    ora-ora serve --profile oh-my-gah --config configs/pair_2gpu_mixed_nvfp4_fp8.yaml --actor-runner direct_actor
+    ora-ora serve --profile oh-my-gah --config configs/single_gpu_actor_nvfp4.yaml
 
     # Standard SGLang 2-GPU 1+1 (lossless W8A16):
     ora-ora serve --profile ordinary --config configs/pair_2gpu_nvfp4.yaml
 
 ## Shared-Weight 1-GPU (+ Optional DFlash2) & 1+N Fleet Plans
     ora-ora serve --profile oh-my-gah --config configs/single_gpu_shared_1plus1_nvfp4.yaml --dry-run
-    ora-ora serve --profile ordinary --config configs/fleet_1plus2_nvfp4.yaml --dry-run
+    ora-ora serve --profile ordinary  --config configs/fleet_1plus2_nvfp4.yaml --dry-run
 
 SingleGpuDualRole (ora_ora/serving/single_gpu_dual_role.py) runs one shared NVFP4 worker on a 32 GB GPU
 with optional attached DFlashWorkerV2 (14.20 GiB boot / 16.11 GiB runtime / 20.02 GiB w/ MuJoCo EGL,
@@ -53,11 +48,10 @@ MultiActorHub (ora_ora/coordinator/multi_actor_hub.py) coordinates 1+N fleets ov
 
 ## RTX 5090 Verified Measurements (Same Checkpoint vs Official TRT-LLM NVFP4)
 - v0.5.0 2-GPU Full-Blood (36-ep abc-sim, n=12 per regime, 0 FOH faults, 0 CUDA errors):
-  - 2.0x realtime (60 Hz target): fixed_2.0 12/12 (100.0%: 8/8 canon + 4/4 puzzles) vs TRT-LLM 11/12 (91.7%);
+  - 2.0x realtime (60 Hz target): 12/12 (100.0%: 8/8 canon + 4/4 puzzles) vs TRT-LLM 11/12 (91.7%);
     TTS mean/P50 21.57 / 19.39 s (<=20s: 7/12 vs 5/12); 42.49 Hz (1.30x vs 32.72 Hz); Actor P50/P95
     49.64 / 55.04 ms (2.08x vs 103.3 ms); 0.0 ms stall (vs 962-1,227 ms); underflows 17.4% vs 98.7% (5.7x fewer).
-    Opt-in thinkbrake_2.0: 10/12 (83.3%: 8/8 canon + 2/4 puzzles), 17.39 s P50 TTS, 41.52 Hz, 0.0 ms stall.
-  - 1.5x realtime (45 Hz target): fixed_1.5 12/12 (100.0%: 8/8 canon + 4/4 puzzles) vs TRT-LLM 10/12 (83.3%);
+  - 1.5x realtime (45 Hz target): 12/12 (100.0%: 8/8 canon + 4/4 puzzles) vs TRT-LLM 10/12 (83.3%);
     34.74 Hz (vs 31.0 Hz); Actor P50/P95 49.82 / 54.14 ms (2.07x); 0.0 ms stall; underflows 10.2% vs 98.4% (9.7x fewer).
   - Diagnostics (36 eps): 5,045/5,461 (92.4%) VisionPeer offloads, 1 graph capture (236 prefix-invariant reuses), 0 errors.
 - Thinker SM120 v2 + W4A4 M=9..16 DFlash2: 2.47x on DFlash2 verify shapes (max_abs=0.0, 0/0/0/0 sanitizer);
@@ -70,7 +64,6 @@ MultiActorHub (ora_ora/coordinator/multi_actor_hub.py) coordinates 1+N fleets ov
 - v0.4.0 1.0x Baseline (30-ep abc-sim & spell_bair_s0):
   - Strict W8A16: 49.71 ms Paced (20.11 Hz) / 54.69 ms B2B; 30-ep abc-sim 26/30 (86.7%, ties TRT-LLM), 54.17 ms Server P50
     (18.46 Hz, 1.80x), 0.0 ms stall, 153/153 (100%) PinnedShm GDN sync (0.39 / 1.43 ms).
-  - Opt-In W8A8: 44.82 ms Paced (22.31 Hz) / 49.08 ms B2B; 30-ep abc-sim 21/30 (18/20 canon, 3/10 puzzles).
 - DirectShmClient: 0.195 ms IPC (-12.3 ms E2E vs WS+JPEG).
 
 [Quickstart](README.md) · [Results](docs/RESULTS.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)

@@ -328,11 +328,8 @@ class TestGdnPipelineChecksum(unittest.TestCase):
         self.assertTrue(DeploymentConfig().sync_opening_think)
 
         pair_configs = [
-            "pair_2gpu_oh_my_gah_nvfp4.yaml",
             "pair_2gpu_nvfp4.yaml",
-            "pair_2gpu_mixed_nvfp4_fp8.yaml",
-            "pair_2gpu_fp8.yaml",
-            "pair_1gpu_colocated_nvfp4.yaml",
+            "fleet_1plus2_nvfp4.yaml",
         ]
         for fname in pair_configs:
             cfg = load_deployment_config(CONFIGS_DIR / fname)

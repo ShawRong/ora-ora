@@ -21,17 +21,12 @@ def _check(t: Any, device: Any, dtype: Any, size: int, alignment: int = 1) -> No
 
 
 _MODULE_EXPORTS: dict[str, str] = {
-    "HybridFP8VisionSM120": "vit_fp8_sm120",
-    "install_hybrid_fp8_vision": "vit_fp8_sm120",
     "VitW16A16SM120Engine": "vit_w16a16_sm120",
     "vit_h16816_gemm": "vit_w16a16_sm120",
     "vit_fa_d72_fp16": "vit_w16a16_sm120",
     "vit_fused_qk_rope_inplace": "vit_w16a16_sm120",
     "vit_fused_add_ln_d1152": "vit_w16a16_sm120",
     "FusedNormQuantNVFP4SM120": "fused_norm_nvfp4_sm120",
-    "DualPassFP8LinearSM120": "fp8_fp16acc_sm120",
-    "SingleGemmThreeTermNVFP4SM120": "fp8_fp16acc_sm120",
-    "try_fp8_linear": "fp8_fp16acc_sm120",
     "w4a4_decode_mm_fp4_sm120": "w4a4_decode_sm120",
     "w4a4_prefill_sm120": "w4a4_prefill_sm120",
     "prepare_w4a4_prefill_sm120": "w4a4_prefill_sm120",
@@ -42,9 +37,6 @@ _MODULE_EXPORTS: dict[str, str] = {
     "gdn_decode_sm120": "gdn_sm120",
     "gdn_prefill_sm120": "gdn_sm120",
     "preallocate_gdn_sm120": "gdn_sm120",
-    "per_token_quant_fp8_fp16safe": "w8a8_prefill_fp16acc_sm120",
-    "w8a8_gemm_fp16acc_sm120": "w8a8_prefill_fp16acc_sm120",
-    "w8a8_prefill_linear_fp16acc": "w8a8_prefill_fp16acc_sm120",
     "fused_silu_mul_nvfp4_quant_sm120": "wave3_epilogue_norm_sm120",
     "fused_silu_mul_dual_fp4_sm120": "wave3_epilogue_norm_sm120",
     "fused_add_rmsnorm_quant_sm120": "wave3_epilogue_norm_sm120",

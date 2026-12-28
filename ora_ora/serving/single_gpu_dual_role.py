@@ -84,7 +84,6 @@ class DualRoleConfig:
     think_tokens: int = 128
     opening_think_tokens: int = 512
     tokens_per_yield: int = 4
-    fast_w8a8_prefill: bool = False
     action_top_k: int = 25
     target_rooted_verify: bool = True
     persistent_action_graph: bool = False
@@ -117,7 +116,6 @@ class DualRoleConfig:
         if self.thinker_context_tokens < max(self.actor_context_tokens, self.think_tokens + 4):
             raise ValueError("Thinker window must fit a complete plan and observation")
         for flag in (
-            "fast_w8a8_prefill",
             "target_rooted_verify",
             "persistent_action_graph",
             "prefix_invariant_graph",
@@ -154,7 +152,6 @@ class DualRoleConfig:
             dflash_checkpoint=self.dflash_checkpoint,
             mem_fraction=self.mem_fraction_static,
             enable_gdn_ring=False,
-            fast_w8a8_prefill=self.fast_w8a8_prefill,
             persistent_action_graph=self.persistent_action_graph,
             prefix_invariant_graph=self.prefix_invariant_graph,
             target_rooted_verify=self.target_rooted_verify,

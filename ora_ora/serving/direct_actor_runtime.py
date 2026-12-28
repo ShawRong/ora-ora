@@ -41,7 +41,6 @@ class DirectActorConfig:
     enable_gdn_ring: bool = True
     ring_slots: int = 4
     verify_checksum: bool = True
-    fast_w8a8_prefill: bool | None = None
     persistent_action_graph: bool = True
     strict_bf16_vit: bool = True
     vit_w16a16: bool = True
@@ -51,8 +50,6 @@ class DirectActorConfig:
     prevent_repeats: bool = False
     adaptive_action_temperature: bool = False
     base_action_temperature: float = 0.0
-    # Approximate action prefill only. Never enable for bit-exact replay.
-    fp8_fp16acc_prefill: bool = False
     vision_peer_socket: str | Path | None = None
     vision_peer_deadline_ms: float = DEFAULT_VISION_PEER_DEADLINE_MS
     target_rooted_verify: bool = False
@@ -80,17 +77,9 @@ class DirectActorConfig:
             raise ValueError("max_text_tokens must be >= 1")
         if not 0.0 <= self.base_action_temperature <= 2.0:
             raise ValueError("base_action_temperature must be in [0.0, 2.0]")
-        if self.fp8_fp16acc_prefill and (self.w8a8 or not (
-                self.persistent_action_graph and self.lazy_suffix and self.temporal_repeat)):
-            raise ValueError("Dual-pass FP8 requires the W8A16 persistent action graph")
-
-    @property
-    def w8a8(self) -> bool:
-        return bool(self.fast_w8a8_prefill) if self.fast_w8a8_prefill is not None else False
 
     # Export before Python startup if the Ora overlay is loaded by sitecustomize.
     def environment(self) -> dict[str, str]:
-        w8a8 = "1" if self.w8a8 else "0"
         env = {
             "ORA_PROFILE": self.profile,
             "PLAYGROUND_PRECISION": "mixed",
@@ -102,11 +91,8 @@ class DirectActorConfig:
             "OMNI_GDN_PREFILL_GRAPH_MAX_SEQS": "1",
             "OMNI_VISION_GRAPH": "1",
             "ORA_VISION_GRAPH_FA4": "1",
-            "ORA_VIT_FP8": "0" if self.strict_bf16_vit else os.environ.get("ORA_VIT_FP8", "0"),
             "ORA_VIT_W16A16": "1" if self.vit_w16a16 else "0",
             "ORA_OPT_KERNELS": "1",
-            "ORA_MIXED_PREFILL_W8A8": w8a8,
-            "ORA_MIXED_W8A8_PREFILL": w8a8,
             "ORA_ACTION_HEAD_FAST": "1",
             "ORA_ACTION_HEAD_ALL_STEPS": "1",
             "ORA_FAST_HOST_PIPE": os.environ.get("ORA_FAST_HOST_PIPE", "1"),
@@ -339,52 +325,12 @@ class _NarrowPrefill:
         return y
 
 
-class _DualProjection:
-    # Compute the 917 live rows only. Restore the graph bucket's padding for the next layer.
-    def apply(self, layer, x, bias=None):
-        from torch.nn.functional import pad
-        from ora_ora.kernels import try_fp8_linear
-
-        if x.shape != (_PREFILL_BUCKET, 4096):
-            raise ValueError("Unexpected FP8 prefill bucket")
-        result = try_fp8_linear(x[:_LIVE_ROWS].contiguous(), layer.weight, layer.row_scale, bias)
-        if result is None:
-            raise ValueError("Unsupported FP8 prefill projection")
-        return pad(result, (0, 0, 0, _PREFILL_BUCKET - _LIVE_ROWS))
-
-
 class _PreQuantTuple(tuple):
-    """Tagged tuple carrying pre-quantized / pre-scaled activations from fused input_layernorm."""
+    """Tagged tuple carrying pre-scaled activations from fused input_layernorm."""
 
     @property
     def shape(self):
         return self[0].shape
-
-
-class _W8A8Prefill:
-    # Single-pass strict W8A8 FP8-FP16-acc prefill with periodic K-tile FP32 promotion.
-    def __init__(self, device, counters: dict[str, int] | None = None):
-        import importlib
-
-        self.mod = importlib.import_module("ora_ora.kernels.w8a8_prefill_fp16acc_sm120")
-        self.counters = counters
-        self.mod.preallocate_buffers(max_m=_PREFILL_BUCKET, k=4096, device=device)
-
-    def apply(self, layer, x, bias=None):
-        if bias is not None:
-            raise ValueError("Unexpected W8A8 prefill bias")
-        if isinstance(x, _PreQuantTuple) and len(x) == 2:
-            q_fp8, scale_a = x
-            if q_fp8.shape != (_PREFILL_BUCKET, 4096):
-                raise ValueError("Unexpected pre-quantized W8A8 prefill bucket")
-            if self.counters is not None:
-                self.counters["w8a8_prefill_hits"] += 1
-            return self.mod.w8a8_gemm_fp16acc_sm120(q_fp8, layer.weight, scale_a, layer.row_scale.view(-1))
-        if x.shape != (_PREFILL_BUCKET, 4096):
-            raise ValueError("Unexpected W8A8 prefill bucket")
-        if self.counters is not None:
-            self.counters["w8a8_prefill_hits"] += 1
-        return self.mod.w8a8_prefill_linear_fp16acc(x, layer.weight, layer.row_scale.view(-1))
 
 
 class _W8A16Prefill:
@@ -1093,29 +1039,17 @@ def _fuse_layer(layer, *, runner=None, counters: dict[str, Any] | None = None,
     norm.forward = normalize
     mlp.forward = project
 
-    # Fuse input_layernorm + FP8/FP16 prefill quant/prep across all 32 layers during fixed-bucket prefill!
+    # Fuse input_layernorm + W8A16 FP16 prefill prep across all 32 layers during fixed-bucket prefill!
     if w3_mod is not None and runner is not None and hasattr(layer, "input_layernorm"):
         in_norm = layer.input_layernorm
         orig_in_norm = in_norm.forward
-        q_fp8_buf, x_f16_buf, scale_buf = prefill_scratch if prefill_scratch is not None else (None, None, None)
+        _, x_f16_buf, scale_buf = prefill_scratch if prefill_scratch is not None else (None, None, None)
 
         def normalize_input(x, residual=None, post_residual_addition=None, *args, **kwargs):
             if (getattr(runner, "_in_fixed_prefill", False)
                     and post_residual_addition is None and not args and kwargs.get("post_residual_addition") is None
                     and x.ndim == 2 and x.shape == (_PREFILL_BUCKET, 4096)):
-                prefill_mode = getattr(runner, "_fixed_prefill_linear_mode", None)
-                if prefill_mode == "w8a8":
-                    q_fp8, scale_a = w3_mod.fused_add_rmsnorm_quant_sm120(
-                        x, residual, in_norm.weight,
-                        mode="w8a8_fp8", eps=in_norm.variance_epsilon, add_one_weight=True,
-                        out_main=q_fp8_buf, out_scale=scale_buf,
-                    )
-                    if counters is not None:
-                        counters["wave3_epilogue_hits"] = counters.get("wave3_epilogue_hits", 0) + 1
-                        counters["wave3_norm_quant_hits"] = counters.get("wave3_norm_quant_hits", 0) + 1
-                    pq = _PreQuantTuple((q_fp8, scale_a))
-                    return pq if residual is None else (pq, residual)
-                if prefill_mode == "w8a16":
+                if getattr(runner, "_fixed_prefill_linear_mode", None) == "w8a16":
                     x_f16, scale_a = w3_mod.fused_add_rmsnorm_quant_sm120(
                         x, residual, in_norm.weight,
                         mode="w8a16_fp16", eps=in_norm.variance_epsilon, add_one_weight=True,
@@ -1153,7 +1087,7 @@ def _install_fusions(model, resources, *, runner=None, counters: dict[str, Any] 
             dev = layers[0].post_attention_layernorm.weight.device
             # Single L2-resident prefill scratch reused across all 32 layers on the capture stream.
             prefill_scratch = (
-                torch.empty((_PREFILL_BUCKET, 4096), dtype=torch.float8_e4m3fn, device=dev),
+                None,
                 torch.empty((_PREFILL_BUCKET, 4096), dtype=torch.float16, device=dev),
                 torch.empty((_PREFILL_BUCKET,), dtype=torch.float32, device=dev),
             )
@@ -1670,15 +1604,8 @@ class _FixedAction:
                 packed = True
             except Exception:
                 packed = False
-            w8a8_prefill = None
             w8a16_prefill = None
-            if runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill:
-                try:
-                    w8a8_prefill = _W8A8Prefill(runner.device, counters=runner._diag)
-                except Exception:
-                    w8a8_prefill = None
-            elif (not runner.config.w8a8 and not runner.config.fp8_fp16acc_prefill
-                  and os.environ.get("ORA_W8A16_PREFILL_SM120", "1").strip().lower() in ("1", "true", "yes", "on")):
+            if os.environ.get("ORA_W8A16_PREFILL_SM120", "1").strip().lower() in ("1", "true", "yes", "on"):
                 try:
                     w8a16_prefill = _W8A16Prefill(runner.device, counters=runner._diag)
                 except Exception:
@@ -1690,23 +1617,16 @@ class _FixedAction:
                         and module.weight.shape in ((24576, 2048), (4096, 6144))
                         and not getattr(module, "weights_padding_cols", 0)):
                     projection = self.packed
-                elif kind == "TargetRowMethod" and runner.config.fp8_fp16acc_prefill:
-                    projection = _DualProjection()
-                elif kind == "TargetRowMethod" and w8a8_prefill is not None:
-                    projection = w8a8_prefill
                 elif kind == "TargetRowMethod" and w8a16_prefill is not None:
                     projection = w8a16_prefill
-                elif (kind == "TargetRowMethod" and not runner.config.w8a8
-                      and module.weight.shape == (64, 4096)):
+                elif kind == "TargetRowMethod" and module.weight.shape == (64, 4096):
                     projection = _NarrowPrefill()
                 else:
                     continue
                 scope.callback(setattr, module, "quant_method", method)
                 module.quant_method = projection
             prev_lin_mode = getattr(runner, "_fixed_prefill_linear_mode", None)
-            runner._fixed_prefill_linear_mode = (
-                "w8a8" if w8a8_prefill is not None else ("w8a16" if w8a16_prefill is not None else None)
-            )
+            runner._fixed_prefill_linear_mode = "w8a16" if w8a16_prefill is not None else None
             scope.callback(setattr, runner, "_fixed_prefill_linear_mode", prev_lin_mode)
             self.graphs = [_record(start), block.graph]
         restore_count = self.verify_width - 1
@@ -1828,7 +1748,6 @@ class DirectActorRunner:
             "w4a4_prefill_hits": 0,
             "w8a16_decode_hits": 0,
             "w8a16_prefill_hits": 0,
-            "w8a8_prefill_hits": 0,
             "gdn_sm120_hits": 0,
             "gdn_sm120_prefill_hits": 0,
             "gdn_sm120_decode_hits": 0,
@@ -2434,7 +2353,6 @@ class DirectActorRunner:
                 "w4a4_decode_hits": 0,
                 "w4a4_prefill_hits": 0,
                 "w8a16_decode_hits": 0,
-                "w8a8_prefill_hits": 0,
                 "vit_bf16_verified": False,
             }
         diag[key] = diag.get(key, 0) + delta

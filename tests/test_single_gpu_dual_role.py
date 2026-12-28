@@ -1,11 +1,13 @@
 # Copyright 2026 Shuo Rong
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only unit tests for v0.5 Single-GPU Slack-Interleaved 1+1 runtime."""
+"""CPU-only checks for single-GPU shared-weight DualRole allocation, D2D GDN transfer, and slack interleaving."""
 
 from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -46,7 +48,6 @@ def _make_runtime(
     deadline_margin_ms: float = 4.0,
     prefill_budget_ms: float = 25.0,
 ):
-    # Token map: 0=\n, 1=word, 2=<|im_end|>, 3=<think>, 4=terminal_b, 5=</think>
     tok = Mock()
     tok.encode.side_effect = lambda text, add_special_tokens=False: [5] if text == "</think>" else [1]
     tok.decode.side_effect = lambda ids, skip_special_tokens=True: " ".join(
@@ -109,50 +110,199 @@ def _make_runtime(
     return rt, policy
 
 
-class ConfigDefaultsTests(unittest.TestCase):
-    def test_v05_strict_w8a16_defaults_and_yaml(self):
-        cfg = dual.DualRoleConfig("policy")
-        self.assertFalse(cfg.fast_w8a8_prefill)
-        self.assertEqual(cfg.action_top_k, 25)
-        self.assertTrue(cfg.target_rooted_verify)
-        self.assertFalse(cfg.persistent_action_graph)
-        self.assertFalse(cfg.prefix_invariant_graph)
-        self.assertEqual(cfg.think_tokens, 128)
-        self.assertEqual(cfg.opening_think_tokens, 512)
+class ConfigTests(unittest.TestCase):
+    def test_import_without_site_packages(self):
+        code = """
+import os, sys
+before = dict(os.environ)
+import ora_ora.serving.single_gpu_dual_role
+assert not {'torch', 'sglang', 'torchvision', 'numpy', 'cuda'}.intersection(sys.modules)
+assert before == dict(os.environ)
+"""
+        subprocess.run([sys.executable, "-B", "-S", "-c", code], cwd=ROOT, check=True)
 
-        actor = cfg.actor_config()
-        self.assertFalse(actor.w8a8)
+    def test_shared_worker_and_strict_w8a16_defaults(self):
+        path = ROOT / "configs/single_gpu_shared_1plus1_nvfp4.yaml"
+        with patch.dict("os.environ", ORA_MODEL_DIR="weights"):
+            config = dual.DualRoleConfig.from_yaml(path)
+        self.assertEqual(config.action_top_k, 25)
+        self.assertTrue(config.target_rooted_verify)
+        self.assertFalse(config.persistent_action_graph)
+        self.assertFalse(config.prefix_invariant_graph)
+        self.assertEqual(config.think_tokens, 128)
+        self.assertEqual(config.opening_think_tokens, 512)
+
+        actor = config.actor_config()
+        self.assertEqual(actor.checkpoint, "weights/policy-nvfp4")
+        self.assertFalse(actor.enable_gdn_ring)
+        self.assertFalse(actor.persistent_action_graph)
         self.assertEqual(actor.action_top_k, 25)
         self.assertTrue(actor.target_rooted_verify)
-        self.assertEqual(actor.environment()["ORA_MIXED_PREFILL_W8A8"], "0")
         self.assertEqual(actor.environment()["ORA_ACTION_HEAD_ALL_STEPS"], "0")
         self.assertEqual(actor.environment()["ORA_TARGET_ROOTED_VERIFY"], "1")
         self.assertEqual(actor.environment()["ORA_ACTION_TOP_K"], "25")
 
-        yaml_path = ROOT / "configs/single_gpu_shared_1plus1_nvfp4.yaml"
-        with patch.dict("os.environ", ORA_MODEL_DIR="weights"):
-            from_yaml = dual.DualRoleConfig.from_yaml(yaml_path)
-        self.assertFalse(from_yaml.fast_w8a8_prefill)
-        self.assertEqual(from_yaml.action_top_k, 25)
-        self.assertTrue(from_yaml.target_rooted_verify)
-        self.assertEqual(from_yaml.think_tokens, 128)
-        self.assertEqual(from_yaml.opening_think_tokens, 512)
+        runner = object.__new__(dual._Actor)
+        runner.config = actor
+        settings = dict(context_length=4200, max_total_tokens=4200, max_running_requests=1)
+        with patch.object(dual.DirectActorRunner, "_settings", return_value=settings):
+            opts = runner._settings(None, None)
+        self.assertEqual(opts["max_running_requests"], 2)
+        self.assertEqual(opts["context_length"], config.thinker_context_tokens + 104)
+        self.assertEqual(opts["max_total_tokens"], config.thinker_context_tokens + 4200)
 
-    def test_invalid_new_config_values(self):
-        for bad in (
+    def test_thinker_allocates_only_a_slot(self):
+        actor = Mock(config=dual.DualRoleConfig("policy").actor_config())
+        with (patch.object(dual.DirectActorRunner, "_start_worker") as start,
+              patch.object(dual.DirectActorRunner, "_allocate") as allocate,
+              patch.object(dual.DirectActorRunner, "reset_episode"),
+              dual._Thinker(actor) as thinker):
+            start.assert_not_called()
+            allocate.assert_called_once_with()
+            self.assertIs(thinker.model_runner, actor.model_runner)
+            self.assertEqual(thinker.config.max_context_tokens, 24576)
+
+    def test_invalid_config(self):
+        for args in (
+            dict(think_tokens=0),
             dict(opening_think_tokens=0),
             dict(opening_think_tokens=1.5),
-            dict(fast_w8a8_prefill="yes"),
+            dict(tokens_per_yield=9),
+            dict(tokens_per_yield=1.5),
+            dict(actor_context_tokens=7),
+            dict(thinker_context_tokens=4095),
+            dict(think_tokens=24575),
+            dict(mem_fraction_static=1),
             dict(stop_on_close_think=1),
             dict(deadline_margin_ms=-1.0),
             dict(prefill_budget_ms=float("inf")),
             dict(inject_text_budget_ms=True),
+            dict(dflash_checkpoint="   "),
         ):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                dual.DualRoleConfig("policy", **bad)
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                dual.DualRoleConfig("policy", **args)
 
 
-class DeadlineSlackTests(unittest.TestCase):
+class TransferTests(unittest.TestCase):
+    def test_byte_parity_includes_sign_bit(self):
+        torch = Mock()
+        torch.cuda.Event.return_value.elapsed_time.return_value = 0.08
+        src, dst = Mock(), Mock()
+        src.view.return_value = bytes([0, 128])
+        dst.view.return_value = bytes([0, 0])
+        torch.equal.side_effect = lambda a, b: a == b
+        with self.assertRaisesRegex(RuntimeError, "mismatch"):
+            dual._copy_gdn(torch, [src], [dst])
+        dst.copy_.assert_called_once_with(src, non_blocking=True)
+        dst.view.return_value = src.view.return_value
+        self.assertEqual(dual._copy_gdn(torch, [src], [dst]), 0.08)
+        src.view.assert_called_with(torch.uint8)
+
+    def test_reject_aliased_slots(self):
+        actor, thinker = Mock(), Mock()
+        thinker.model_runner = actor.model_runner
+        thinker.mamba_pool = actor.mamba_pool
+        actor._req_cpu.item.return_value, thinker._req_cpu.item.return_value = 1, 2
+        actor.mamba_pool_idx = thinker.mamba_pool_idx = 1
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            dual._validate_slots(actor, thinker)
+        thinker.mamba_pool_idx = 2
+        kv = actor._torch.cat.return_value
+        kv.unique.return_value.numel.return_value = 4
+        kv.numel.return_value = 5
+        with self.assertRaisesRegex(ValueError, "KV"):
+            dual._validate_slots(actor, thinker)
+
+
+class ScheduleAndSlackTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = SimpleNamespace(
+            protocol=SimpleNamespace(think_token_id=3, stop_token_id=2, text_vocabulary_size=5),
+            terminal_b_id=4, newline_token_id=0, tokenizer=Mock(),
+        )
+        self.policy.tokenizer.decode.return_value = "plan"
+        self.rt = object.__new__(dual.SingleGpuDualRole)
+        self.rt._use = lambda stream: nullcontext()
+        self.rt._actor_stream, self.rt._thinker_stream = object(), object()
+        self.rt.actor_state, self.rt.thinker_state = Mock(), Mock()
+        self.rt.thinker_state.policy = self.policy
+        self.rt.thinker_state.resident_tokens = 0
+        self.rt.thinker_state._prepare.return_value.input_ids.numel.return_value = 917
+        self.rt._torch = Mock()
+        self.rt.config = dual.DualRoleConfig("policy")
+        self.rt._generation = None
+
+    def test_action_delivered_before_each_bounded_slice(self):
+        events = []
+        self.rt._generation = dual._Generation(self.policy, 32, fixed_length=True)
+
+        def consume(token):
+            events.append(token)
+            return _Scores([0, 1, 2, 0, 3, 10])
+
+        self.rt.thinker_state.consume = consume
+        for i in range(9):
+            start = len(events)
+            plan = self.rt.tick([], None, lambda action: events.append("published"))
+            self.assertEqual(events[start], "published")
+            self.assertLessEqual(len(events) - start, 5)
+            self.assertEqual(plan is None, i < 8)
+        self.assertEqual(plan.token_ids, (1,) * 32)
+        self.assertFalse(self.rt.thinking)
+        self.assertEqual([e for e in events if e != "published"], [3] + [1] * 32 + [2, 0])
+        self.assertIsNone(self.rt.advance_thinker())
+
+    def test_natural_stop_across_yields(self):
+        gen = dual._Generation(self.policy, 32, fixed_length=False)
+        consume = Mock(return_value=_Scores([0, 1, 2, 0, 3]))
+        self.assertIsNone(gen.advance(consume, 2))
+        self.assertEqual(gen.advance(consume, 1).token_ids, ())
+        self.assertEqual([c.args[0] for c in consume.call_args_list], [3, 2, 0])
+
+    def test_vision_reuses_actor_stream_and_decode_waits(self):
+        rt = self.rt
+        del rt._use
+        rt._owner = dual.get_ident()
+        rt._closed = False
+        rt._actor_stream, rt._thinker_stream = Mock(), Mock()
+        rt._last = rt._actor_stream
+        rt._torch.inference_mode.side_effect = nullcontext
+        rt._torch.cuda.stream.side_effect = nullcontext
+        rt.thinker_state.consume.return_value = _Scores([0, 1, 0, 0, 0])
+        with patch.object(dual, "_copy_gdn"):
+            rt.start_replan([], None)
+        rt._torch.cuda.stream.assert_called_once_with(rt._actor_stream)
+        rt.advance_thinker()
+        rt._thinker_stream.wait_stream.assert_called_once_with(rt._actor_stream)
+        rt._torch.cuda.stream.assert_called_with(rt._thinker_stream)
+        rt.step_action_jpegs([], None)
+        rt._actor_stream.wait_stream.assert_called_once_with(rt._thinker_stream)
+        rt._torch.cuda.stream.assert_called_with(rt._actor_stream)
+
+    def test_replan_flushes_before_copy_and_keeps_thinker_kv(self):
+        actor, thinker = self.rt.actor_state, self.rt.thinker_state
+        events = []
+        actor.flush_suffix.side_effect = lambda: events.append("flush")
+        thinker.resident_tokens = 123
+        thinker.observe.side_effect = lambda *args: events.append("observe")
+        with patch.object(dual, "_copy_gdn", side_effect=lambda *args: events.append("copy")):
+            self.rt.start_replan([], None)
+            with self.assertRaises(RuntimeError):
+                self.rt.start_replan([], None)
+        self.assertEqual(events, ["flush", "copy", "observe"])
+        self.assertEqual(thinker.resident_tokens, 123)
+        self.rt.reset_episode()
+        self.assertFalse(self.rt.thinking)
+        actor.reset_episode.assert_called_once()
+        thinker.reset_episode.assert_called_once()
+
+    def test_overflow_before_copy(self):
+        self.rt.thinker_state.resident_tokens = self.rt.config.thinker_context_tokens - 917 - 34
+        with patch.object(dual, "_copy_gdn") as copy, self.assertRaises(ValueError):
+            self.rt.start_replan([], None)
+        copy.assert_not_called()
+        self.assertFalse(self.rt.thinking)
+
     def test_deadline_aware_slicing_stops_before_deadline(self):
         clock = _FakeClock(10.0)
         rt, policy = _make_runtime(clock=clock, think_tokens=10, deadline_margin_ms=5.0)
@@ -162,12 +312,11 @@ class DeadlineSlackTests(unittest.TestCase):
 
         def consume(tok_id):
             consumed.append(tok_id)
-            clock.advance_ms(4.0)  # 4 ms per decode token
-            return _Scores([0, 9, 1, 0, 10, 0])  # picks token 1 (4 is terminal_b masked)
+            clock.advance_ms(4.0)
+            return _Scores([0, 9, 1, 0, 10, 0])
 
         rt.thinker_state.consume = consume
 
-        # 24 ms slack minus 5 ms margin -> stops at 20 ms (5 tokens), strictly BEFORE deadline!
         deadline = clock() + 0.024
         plan = rt.advance_thinker(deadline_s=deadline)
         self.assertIsNone(plan)
@@ -178,9 +327,7 @@ class DeadlineSlackTests(unittest.TestCase):
         self.assertEqual(t["deadline_yields"], 1)
         self.assertEqual(t["mid_episode_stall_ms"], 0.0)
 
-        # Give a generous 100 ms slack window -> finishes remaining tokens + terminators
-        deadline2 = clock() + 0.100
-        plan2 = rt.advance_thinker(deadline_s=deadline2)
+        plan2 = rt.advance_thinker(deadline_s=clock() + 0.100)
         self.assertIsNotNone(plan2)
         self.assertEqual(plan2.token_ids, (1,) * 10)
         self.assertFalse(rt.thinking)
@@ -192,7 +339,6 @@ class DeadlineSlackTests(unittest.TestCase):
     def test_deferred_slack_prefill_adds_zero_ms_to_actor(self):
         clock = _FakeClock(20.0)
         rt, _ = _make_runtime(clock=clock, think_tokens=4, deadline_margin_ms=4.0, prefill_budget_ms=25.0)
-
         events = []
 
         def observe(prepared, reserve):
@@ -202,22 +348,19 @@ class DeadlineSlackTests(unittest.TestCase):
         def consume(tok_id):
             events.append(f"tok:{tok_id}")
             clock.advance_ms(4.0)
-            return _Scores([0, 1, 5, 0, 9, 0])  # immediately picks stop_token_id=2
+            return _Scores([0, 1, 5, 0, 9, 0])
 
         rt.thinker_state.observe.side_effect = observe
         rt.thinker_state.consume.side_effect = consume
 
-        # Queue replan: must NOT touch GPU yet
         rt.queue_replan(["jpg"], [0.0], prompt=None, max_tokens=4)
         self.assertTrue(rt.replan_queued)
         self.assertFalse(rt.thinking)
         self.assertEqual(events, [])
 
-        # Duplicate queue must fail
         with self.assertRaises(RuntimeError):
             rt.queue_replan(["jpg"], [0.0])
 
-        # Tight slack (15 ms < 25 ms prefill_budget_ms): must defer without starting prefill
         with patch.object(dual, "_copy_gdn", return_value=0.05) as copy_gdn:
             plan = rt.advance_thinker(deadline_s=clock() + 0.015)
             self.assertIsNone(plan)
@@ -225,7 +368,6 @@ class DeadlineSlackTests(unittest.TestCase):
             copy_gdn.assert_not_called()
             self.assertEqual(rt.telemetry()["deadline_yields"], 1)
 
-        # Next tick with 80 ms slack: publishes action first, then prefills + decodes in slack!
         with patch.object(dual, "_copy_gdn", return_value=0.042):
             plan = rt.tick(
                 ["jpg"],
@@ -247,21 +389,14 @@ class DeadlineSlackTests(unittest.TestCase):
 
     def test_close_think_early_stop_and_tag_stripping(self):
         clock = _FakeClock(30.0)
-        rt, policy = _make_runtime(clock=clock, stop_on_close_think=True, think_tokens=32)
+        _, policy = _make_runtime(clock=clock, stop_on_close_think=True, think_tokens=32)
         gen = dual._Generation(policy, 32, fixed_length=False, stop_on_close_think=True)
-        # Emit token 1, then </think>=5 -> should append stop_token_id=2, newline=0 and finish cleanly
-        seq = iter([
-            _Scores([0, 9, 0, 0, 0, 0]),  # picks 1
-            _Scores([0, 0, 0, 0, 0, 9]),  # picks 5 (</think>)
-        ])
+        seq = iter([_Scores([0, 9, 0, 0, 0, 0]), _Scores([0, 0, 0, 0, 0, 9])])
         consumed = []
 
         def consume(tok_id):
             consumed.append(tok_id)
-            try:
-                return next(seq)
-            except StopIteration:
-                return _Scores([0, 0, 0, 0, 0, 0])
+            return next(seq, _Scores([0] * 6))
 
         plan = gen.advance(consume, 10)
         self.assertIsNotNone(plan)
@@ -273,41 +408,23 @@ class DeadlineSlackTests(unittest.TestCase):
         clock = _FakeClock(40.0)
         rt, _ = _make_runtime(clock=clock, actor_context_tokens=4096)
 
-        # Empty plan skipped cleanly
-        empty_res = rt.inject_plan(dual.Plan((), "<think></think>"))
-        self.assertEqual(empty_res, {"injected": False, "reason": "empty_plan"})
-
-        # Deadline too close for text_only (< 18 ms) -> defers cleanly
-        deferred = rt.inject_plan(dual.Plan((1,), "Pick block A"), deadline_s=clock() + 0.010)
-        self.assertIsNone(deferred)
+        self.assertEqual(rt.inject_plan(dual.Plan((), "<think></think>")), {"injected": False, "reason": "empty_plan"})
+        self.assertIsNone(rt.inject_plan(dual.Plan((1,), "Pick block A"), deadline_s=clock() + 0.010))
         self.assertEqual(rt.telemetry()["deadline_yields"], 1)
 
-        # Text-only injection succeeds when jpegs=None
         res_txt = rt.inject_plan(dual.Plan((1,), "Pick block A"), deadline_s=clock() + 0.050)
         self.assertTrue(res_txt["injected"])
         self.assertEqual(res_txt["mode"], "text_only")
         rt.actor_state.inject_reasoning_text.assert_called_once()
 
-        # Fresh-obs injection when actor has ample KV headroom
         rt.actor_state.resident_tokens = 1100
-        res_fresh = rt.inject_plan(
-            dual.Plan((1,), "Place block B"),
-            jpegs=["j"],
-            state=[0.0],
-            deadline_s=clock() + 0.080,
-        )
+        res_fresh = rt.inject_plan(dual.Plan((1,), "Place block B"), jpegs=["j"], state=[0.0], deadline_s=clock() + 0.080)
         self.assertTrue(res_fresh["injected"])
         self.assertEqual(res_fresh["mode"], "fresh_obs")
         rt.actor_state.prefill_opening.assert_called_once()
 
-        # Near actor_context_tokens -> automatically falls back to text_only instead of overflowing!
         rt.actor_state.resident_tokens = 3200
-        res_fb = rt.inject_plan(
-            dual.Plan((1,), "Place block C"),
-            jpegs=["j"],
-            state=[0.0],
-            deadline_s=clock() + 0.080,
-        )
+        res_fb = rt.inject_plan(dual.Plan((1,), "Place block C"), jpegs=["j"], state=[0.0], deadline_s=clock() + 0.080)
         self.assertTrue(res_fb["injected"])
         self.assertEqual(res_fb["mode"], "text_only")
         self.assertEqual(rt.telemetry()["plans_injected"], 3)
@@ -315,7 +432,6 @@ class DeadlineSlackTests(unittest.TestCase):
     def test_run_opening_think_and_reset_telemetry(self):
         clock = _FakeClock(50.0)
         rt, _ = _make_runtime(clock=clock, opening_think_tokens=64)
-        # Produce 3 tokens then stop
         logits_seq = iter([
             _Scores([0, 9, 0, 0, 0, 0]),
             _Scores([0, 9, 0, 0, 0, 0]),
@@ -332,19 +448,15 @@ class DeadlineSlackTests(unittest.TestCase):
 
         rt.reset_episode()
         t = rt.telemetry()
-        self.assertEqual(t["plans_completed"], 0)
-        self.assertEqual(t["plans_injected"], 0)
-        self.assertEqual(t["gdn_copy_ms"], [])
-        self.assertEqual(t["actor_step_ms"], [])
+        self.assertEqual((t["plans_completed"], t["plans_injected"]), (0, 0))
+        self.assertEqual((t["gdn_copy_ms"], t["actor_step_ms"]), ([], []))
 
     def test_thinker_role_guard_restores_flag_on_exception(self):
         actor = Mock(_thinker_active=False)
         thinker = object.__new__(dual._Thinker)
         thinker._actor = actor
         thinker._input = Mock()
-        thinker.resident_tokens = 10
-        thinker.next_position = 10
-        thinker.physical_tokens = 10
+        thinker.resident_tokens = thinker.next_position = thinker.physical_tokens = 10
         thinker._decode_batch = Mock(return_value="batch")
         seen_flag = []
 
@@ -376,12 +488,11 @@ class DeadlineSlackTests(unittest.TestCase):
         rt._generation = dual._Generation(policy, 4, fixed_length=True)
 
         def slow_consume(tok_id):
-            clock.advance_ms(12.0)  # exceeds 10 ms deadline by 2 ms
+            clock.advance_ms(12.0)
             return _Scores([0, 9, 1, 0, 10, 0])
 
         rt.thinker_state.consume = slow_consume
-        deadline = clock() + 0.010
-        rt.advance_thinker(deadline_s=deadline)
+        rt.advance_thinker(deadline_s=clock() + 0.010)
         self.assertAlmostEqual(rt.telemetry()["mid_episode_stall_ms"], 2.0, places=3)
 
     def test_inject_plan_handles_actor_kv_full_and_opening_excludes_slack_slices(self):
@@ -398,13 +509,13 @@ class DeadlineSlackTests(unittest.TestCase):
 
     def test_dflash_slack_slicing_deadline_yield_and_completion(self):
         clock = _FakeClock(90.0)
-        rt, policy = _make_runtime(clock=clock, think_tokens=16, deadline_margin_ms=4.0)
+        rt, _ = _make_runtime(clock=clock, think_tokens=16, deadline_margin_ms=4.0)
         rt.config = dual.DualRoleConfig(
             "policy", dflash_checkpoint="dflash2", think_tokens=16, dflash_step_budget_ms=14.0
         )
         rt.thinker_state.has_dflash = True
         rt.thinker_state.observe.return_value = 1
-        blocks = iter([[1, 1, 1, 1], [1, 1, 2]])  # 4 tokens then 2 tokens + stop=2
+        blocks = iter([[1, 1, 1, 1], [1, 1, 2]])
 
         def step_dflash():
             clock.advance_ms(12.0)
@@ -413,7 +524,6 @@ class DeadlineSlackTests(unittest.TestCase):
         rt.thinker_state.step_dflash = step_dflash
         with patch.object(dual, "_copy_gdn", return_value=0.05):
             rt.start_replan(["j"], [0.0], prompt="Solve", max_tokens=16)
-        # 25 ms slack minus 14 ms dflash_step_budget -> executes 1 block (12 ms), then yields!
         deadline1 = clock() + 0.025
         p1 = rt.advance_thinker(deadline_s=deadline1)
         self.assertIsNone(p1)
@@ -421,16 +531,12 @@ class DeadlineSlackTests(unittest.TestCase):
         self.assertEqual(rt.telemetry()["dflash_steps"], 1)
         self.assertEqual(rt.telemetry()["deadline_yields"], 1)
 
-        # Next slack slice finishes on stop_token_id=2
         p2 = rt.advance_thinker(deadline_s=clock() + 0.050)
         self.assertIsNotNone(p2)
         self.assertEqual(p2.token_ids, (1, 1, 1, 1, 1, 1, 1))
         self.assertEqual(rt.telemetry()["dflash_steps"], 2)
         self.assertEqual(rt.telemetry()["plans_completed"], 1)
         self.assertEqual(rt.telemetry()["mid_episode_stall_ms"], 0.0)
-
-        with self.assertRaises(ValueError):
-            dual.DualRoleConfig("policy", dflash_checkpoint="   ")
 
 
 if __name__ == "__main__":

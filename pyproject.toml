@@ -61,7 +61,6 @@ Issues = "https://github.com/ShawRong/ora-ora/issues"
 include = ["ora_ora*"]
 
 [tool.setuptools.package-data]
-"ora_ora.serving" = ["dispatch_sm120.json"]
 "ora_ora.kernels" = ["*.cu"]
 
 [tool.pytest.ini_options]

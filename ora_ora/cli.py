@@ -20,16 +20,27 @@ from urllib.parse import urlparse
 
 from ora_ora import __version__
 from ora_ora.config import (
-    ACTOR_RUNNERS, PREVIEW_KERNELS, RUNTIME_PROFILES, DeploymentConfig, SharedWorkerDeployment, load_deployment_config,
+    ACTOR_RUNNERS, RUNTIME_PROFILES, DeploymentConfig, SharedWorkerDeployment, load_deployment_config,
 )
 from ora_ora.connectors import CANONICAL_ORA_GDN_SPEC, VALID_TRANSPORTS, select_transport
 from ora_ora.coordinator import VALID_PRECISIONS
 from ora_ora.serving import (
-    DEFAULT_DISPATCH_JSON,
     check_overlay,
     inspect_serving_runtime,
     install_overlay,
     uninstall_overlay,
+)
+
+_SM120_KERNEL_IDS = (
+    "w4a4_decode_sm120",
+    "w4a4_prefill_sm120",
+    "w8a16_decode_sm120",
+    "w8a16_prefill_sm120",
+    "vit_w16a16_sm120",
+    "gdn_sm120",
+    "wave3_epilogue_norm_sm120",
+    "attn_sm120",
+    "fused_norm_nvfp4_sm120",
 )
 
 
@@ -111,8 +122,6 @@ def _merge_role_env(role_env: dict[str, str]) -> dict[str, str]:
                 "ORA_VISION_PEER_LAYOUT", "ORA_TARGET_ROOTED_VERIFY", "ORA_HOST_TIMING_BREAKDOWN",
                 "ORA_PREFIX_INVARIANT_GRAPH", "ORA_ACTION_TOP_K"):
         env.pop(key, None)
-    for flag in PREVIEW_KERNELS:
-        env.pop("ORA_" + flag.upper(), None)
     existing_pp = env.get("PYTHONPATH", "")
     new_pp = role_env.get("PYTHONPATH", "")
     for k, v in role_env.items():
@@ -159,8 +168,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 raise ValueError("Shared NVFP4 worker accepts --model-dir and no separate server overrides")
             if args.model_dir:
                 cfg.shared_worker = replace(cfg.shared_worker, checkpoint=str(Path(args.model_dir) / "policy-nvfp4"))
-            plan = cfg.build_launch_plan(ora_serve_script=_resolve_serve_script(args), runtime_profile=args.profile,
-                                         fast_w8a8_prefill=args.fast_w8a8_prefill)
+            plan = cfg.build_launch_plan(ora_serve_script=_resolve_serve_script(args), runtime_profile=args.profile)
             print(f"[ora-ora] {plan['profile_notice']} {plan['deployment_notice']}", file=sys.stderr)
             print(json.dumps(plan, indent=2))
             return 0
@@ -191,14 +199,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         cfg.gdn_bridge.transport = args.transport
     if args.w_wait_ms is not None:
         cfg.w_wait_ms = float(args.w_wait_ms)
-    # A YAML setting alone must never switch ordinary serving to W8A8.
-    if args.profile == "ordinary":
-        cfg.actor.mixed_prefill_w8a8 = False
 
     serve_script = _resolve_serve_script(args)
     try:
         plan = cfg.build_launch_plan(ora_serve_script=serve_script, runtime_profile=args.profile,
-                                     fast_w8a8_prefill=args.fast_w8a8_prefill, action_top_k=args.action_top_k)
+                                     action_top_k=args.action_top_k)
     except ValueError as exc:
         print(f"[ora-ora] {exc}", file=sys.stderr)
         return 2
@@ -212,7 +217,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     runtime = inspect_serving_runtime(
         ora_serve_script=serve_script,
         require_disagg_overlay=bool(plan["requires_ora_ora_overlay"]),
-        checkpoints=cfg.configured_checkpoints(),
+        checkpoints=cfg.configured_checkpoints(runtime_profile=args.profile),
     )
     if not runtime.ready:
         print("[ora-ora] Preflight check failed (missing upstream Ora runtime, overlay, or checkpoints):", file=sys.stderr)
@@ -293,7 +298,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         rt = inspect_serving_runtime(
             ora_serve_script=_resolve_serve_script(args),
             require_disagg_overlay=bool(plan["requires_ora_ora_overlay"]),
-            checkpoints=cfg.configured_checkpoints(),
+            checkpoints=cfg.configured_checkpoints(runtime_profile=args.profile),
         )
         runtime_report = rt.to_dict()
         ready = rt.ready
@@ -303,20 +308,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(json.dumps({"ready": False, "error": str(exc)}))
         return 1
-    dispatch = json.loads(DEFAULT_DISPATCH_JSON.read_text(encoding="utf-8"))
-    gpu = dispatch["target_gpu"]
     report = {
         "ora_ora_version": __version__,
         "runtime_profile": args.profile,
         "python": platform.python_version(),
         "python_ge_3_12": sys.version_info >= (3, 12),
         "platform": platform.platform(),
-        "target_hardware": f"{gpu['name']} ({gpu['sm_arch']})",
+        "target_hardware": "NVIDIA GeForce RTX 5090 (sm_120a)",
         "deployment_notice": deployment_notice,
         "gpu_topology": gpu_topology,
         "gdn_state_spec": CANONICAL_ORA_GDN_SPEC.to_dict(),
         "gdn_transport_selection": vars(selection) if selection else None,
-        "sm120_hot_kernels": sorted({r["kernel_id"] for r in dispatch["rules"] + dispatch["fp8_rules"]}),
+        "sm120_hot_kernels": list(_SM120_KERNEL_IDS),
         "ora_model_dir": str(model_dir),
         "ora_model_dir_exists": model_dir.exists(),
         "optional_dependencies": opt_deps,
@@ -348,8 +351,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Inspect (--dry-run) or launch Actor/Thinker serving processes")
     p_serve.add_argument(
         "--profile", choices=RUNTIME_PROFILES, default="ordinary",
-        help="ordinary (default) uses lossless W8A16 with SGLang. oh-my-gah enables 9-kernel DirectActor/SM120 "
-             "serving (defaulting to strict lossless W8A16; pass --fast-w8a8-prefill to opt into W8A8).",
+        help="ordinary (default) uses lossless W8A16 with SGLang. oh-my-gah enables DirectActor and SM120 "
+             "kernels with strict lossless W8A16 prefill.",
     )
     p_serve.add_argument("--config", type=Path, default=None, help="Path to YAML deployment config")
     p_serve.add_argument("--precision", choices=VALID_PRECISIONS, default=None, help="Shared Actor+Thinker precision override")
@@ -368,9 +371,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--transport", choices=VALID_TRANSPORTS, default=None, help="GDN StateConnector transport")
     p_serve.add_argument("--w-wait-ms", type=float, default=None, help="Mid-episode bounded wait ms (0 = pure async)")
     p_serve.add_argument("--action-top-k", type=int, help="DirectActor sampling limit (0 disables)")
-    p_serve.add_argument("--fast-w8a8-prefill", action=argparse.BooleanOptionalAction,
-                         help="Opt into W8A8 NVFP4 prefill. Both ordinary and oh-my-gah default to strict lossless "
-                              "W8A16 prefill; pass --fast-w8a8-prefill (or mixed_prefill_w8a8: true in oh-my-gah YAML) for W8A8.")
     p_serve.add_argument("--wait-ready", action="store_true", help="Wait for Actor port readiness before launching Thinker (always on in 1-GPU co-located mode)")
     p_serve.add_argument("--ready-timeout", type=float, default=300.0, help="Seconds to wait for Actor TCP readiness in serialized startup")
     p_serve.add_argument("--ora-root", default=None, help="Path to upstream amazon-far/Ora checkout (or $ORA_REPO_DIR)")
