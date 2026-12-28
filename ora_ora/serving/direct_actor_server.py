@@ -271,7 +271,9 @@ class DirectBackend:
 
     async def close(self):
         self.context = None
-        self.detach_shm_receiver()
+        if self.shm_receiver is not None:
+            self.shm_receiver.release_all_active()
+            self.shm_receiver.reset_sequence_tracking()
         self.runner.reset_episode()
 
     def export_direct_gdn(self, msg, active_sid):
