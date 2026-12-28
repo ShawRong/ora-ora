@@ -1395,7 +1395,8 @@ def _vision_forward(model, grid, *, use_w16a16: bool = True, counters: dict[str,
     from sglang.srt.models.qwen3_vl import prepare_vision_attention_metadata
 
     if (use_w16a16 and os.environ.get("ORA_VIT_W16A16", "1") == "1"
-            and os.environ.get("ORA_OPT_KERNELS", "1") == "1"
+            and (os.environ.get("ORA_OPT_KERNELS", "1") == "1"
+                 or os.environ.get("ORA_THINKER_SM120_KERNELS") == "1")
             and torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
         try:
             from ora_ora.kernels import VitW16A16SM120Engine

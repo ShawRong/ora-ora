@@ -589,6 +589,35 @@ class TestThinkerConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "actor"):
             self.load("actor:\n  sm120_kernels: true")
 
+    def test_vision_peer_forward_matches_w16a16_when_thinker_sm120_enabled_without_opt_kernels(self):
+        import types
+        from unittest.mock import MagicMock
+        from ora_ora.serving import direct_actor_runtime as dar
+
+        fake_engine = MagicMock()
+        fake_engine.forward.return_value = "emb"
+        fake_torch = MagicMock()
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.cuda.get_device_capability.return_value = (12, 0)
+        fake_qwen3 = types.ModuleType("sglang.srt.models.qwen3_vl")
+        fake_qwen3.prepare_vision_attention_metadata = MagicMock()
+        fake_kernels = types.ModuleType("ora_ora.kernels")
+        fake_kernels.VitW16A16SM120Engine = MagicMock(return_value=fake_engine)
+        modules = {
+            "torch": fake_torch,
+            "sglang": types.ModuleType("sglang"),
+            "sglang.srt": types.ModuleType("sglang.srt"),
+            "sglang.srt.models": types.ModuleType("sglang.srt.models"),
+            "sglang.srt.models.qwen3_vl": fake_qwen3,
+            "ora_ora.kernels": fake_kernels,
+        }
+        with patch.dict(sys.modules, modules), patch.dict(
+            os.environ, {"ORA_OPT_KERNELS": "0", "ORA_THINKER_SM120_KERNELS": "1"}, clear=True
+        ):
+            fwd, backend = dar._vision_forward(MagicMock(), [[1, 28, 38]])
+        self.assertEqual(backend, dar.BACKEND_W16A16_V4)
+        self.assertEqual(fwd("px"), "emb")
+
 
 if __name__ == "__main__":
     unittest.main()
