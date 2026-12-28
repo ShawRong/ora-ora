@@ -396,6 +396,42 @@ class DeadlineSlackTests(unittest.TestCase):
         res = rt.inject_plan(dual.Plan((1,), "Pick C"), deadline_s=clock() + 0.080)
         self.assertEqual(res, {"injected": False, "reason": "actor_kv_full"})
 
+    def test_dflash_slack_slicing_deadline_yield_and_completion(self):
+        clock = _FakeClock(90.0)
+        rt, policy = _make_runtime(clock=clock, think_tokens=16, deadline_margin_ms=4.0)
+        rt.config = dual.DualRoleConfig(
+            "policy", dflash_checkpoint="dflash2", think_tokens=16, dflash_step_budget_ms=14.0
+        )
+        rt.thinker_state.has_dflash = True
+        rt.thinker_state.observe.return_value = 1
+        blocks = iter([[1, 1, 1, 1], [1, 1, 2]])  # 4 tokens then 2 tokens + stop=2
+
+        def step_dflash():
+            clock.advance_ms(12.0)
+            return next(blocks)
+
+        rt.thinker_state.step_dflash = step_dflash
+        with patch.object(dual, "_copy_gdn", return_value=0.05):
+            rt.start_replan(["j"], [0.0], prompt="Solve", max_tokens=16)
+        # 25 ms slack minus 14 ms dflash_step_budget -> executes 1 block (12 ms), then yields!
+        deadline1 = clock() + 0.025
+        p1 = rt.advance_thinker(deadline_s=deadline1)
+        self.assertIsNone(p1)
+        self.assertLess(clock(), deadline1)
+        self.assertEqual(rt.telemetry()["dflash_steps"], 1)
+        self.assertEqual(rt.telemetry()["deadline_yields"], 1)
+
+        # Next slack slice finishes on stop_token_id=2
+        p2 = rt.advance_thinker(deadline_s=clock() + 0.050)
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2.token_ids, (1, 1, 1, 1, 1, 1, 1))
+        self.assertEqual(rt.telemetry()["dflash_steps"], 2)
+        self.assertEqual(rt.telemetry()["plans_completed"], 1)
+        self.assertEqual(rt.telemetry()["mid_episode_stall_ms"], 0.0)
+
+        with self.assertRaises(ValueError):
+            dual.DualRoleConfig("policy", dflash_checkpoint="   ")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1005,6 +1005,8 @@ class _ActionBlock:
         try:
             with forward_context(ForwardContext(attn_backend=self.backend), forward_batch=self.batch):
                 hidden = model.model(input_ids=self.ids, positions=self.batch.mrope_positions, forward_batch=self.batch)
+                if isinstance(hidden, tuple):
+                    hidden = hidden[0]
                 if self.layer_index != self.live[-1].size(0):
                     raise RuntimeError("Incomplete GDN checkpoint")
                 if self.verify:
@@ -1621,6 +1623,8 @@ class _FixedAction:
                 with prefill.model_context(), prefill._prefill_forward_context(
                         batch, num_tokens=_PREFILL_BUCKET, raw_num_tokens=_LIVE_ROWS):
                     hidden = model.model(batch.input_ids, batch.mrope_positions, batch, input_embeds=batch.input_embeds)
+                    if isinstance(hidden, tuple):
+                        hidden = hidden[0]
             finally:
                 runner._in_fixed_prefill = False
             logits = model.logits_processor._compute_lm_head(hidden[_LIVE_ROWS-1:_LIVE_ROWS], model.lm_head)[0]
@@ -1642,6 +1646,8 @@ class _FixedAction:
         def decode(i, row):
             with forward_context(ForwardContext(attn_backend=block.backend), forward_batch=row):
                 hidden = model.model(input_ids=row.input_ids, positions=row.mrope_positions, forward_batch=row)
+                if isinstance(hidden, tuple):
+                    hidden = hidden[0]
                 logits = model.logits_processor._compute_lm_head(hidden, model.lm_head)[0]
                 tokens[i+1:i+2].copy_(_pick_slot(logits, runner.allowed[i+1], i + 1, runner))
 
@@ -2088,7 +2094,8 @@ class DirectActorRunner:
             tensor.zero_()
         window = getattr(self.mamba_pool.mamba_cache, "intermediate_conv_window", None)
         if window is not None:
-            window[:, self.mamba_pool_idx].zero_()
+            for w in (window if isinstance(window, (list, tuple)) else (window,)):
+                w[:, self.mamba_pool_idx].zero_()
         self.resident_tokens = self.next_position = self.physical_tokens = self.turn = 0
         self._last_route_stats = {}
         self._episode_guard_start = getattr(self, "_diag", {}).get("anti_stall_guard_fires", 0)
@@ -2124,7 +2131,7 @@ class DirectActorRunner:
             self._position, self._mrope, is_extend_in_batch=False, can_run_decode_cuda_graph=True,
         )
 
-    def _extend(self, prepared, ids, positions, *, reserve: int):
+    def _extend(self, prepared, ids, positions, *, reserve: int, capture_hidden_mode=None):
         from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem, MultimodalInputs
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
@@ -2156,6 +2163,8 @@ class DirectActorRunner:
             is_extend_in_batch=True, can_run_decode_cuda_graph=False, can_run_dp_prefill_cuda_graph=True,
             contains_last_prefill_chunk=True,
         )
+        if capture_hidden_mode is not None:
+            batch.capture_hidden_mode = capture_hidden_mode
         return self.model_runner.forward(batch)
 
     def _observation(self, jpegs, state):
