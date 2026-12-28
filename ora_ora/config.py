@@ -117,6 +117,7 @@ _ALLOWED_THINKER_KEYS = {
     "vision_attention",
     "vision_graph",
     "opt_kernels",
+    "dual_row_fp4",
 }
 _ALLOWED_MTP_KEYS = {"enabled", "checkpoint", "short_block_size"}
 _ALLOWED_GDN_KEYS = {"transport", "ring_slots", "gdn_mode", "export_mode", "verify_checksum"}
@@ -318,6 +319,10 @@ class ThinkerRoleConfig:
     fused_norm_nvfp4: bool = True
     fp8_dual_pass: bool = True
     max_text_tokens: int | None = None
+    dual_row_fp4: bool = False
+
+
+ThinkerConfig = ThinkerRoleConfig
 
 
 @dataclass
@@ -461,6 +466,8 @@ class DeploymentConfig:
             raise ValueError(f"Invalid actor.precision={self.actor.precision!r}")
         if self.thinker.precision not in VALID_PRECISIONS:
             raise ValueError(f"Invalid thinker.precision={self.thinker.precision!r}")
+        if not isinstance(self.thinker.dual_row_fp4, bool):
+            raise ValueError("thinker.dual_row_fp4 must be a boolean")
         if self.gdn_bridge.transport not in VALID_TRANSPORTS:
             raise ValueError(f"Invalid gdn_bridge.transport={self.gdn_bridge.transport!r}")
         if self.gdn_bridge.gdn_mode not in ("correct", "off"):
@@ -637,6 +644,11 @@ class DeploymentConfig:
             "ORA_PROFILE": runtime_profile,
             "ORA_MIXED_PREFILL_W8A8": "1" if w8a8 else "0",
         }
+        # The launcher inherits the parent environment in both workers. Scope a shell
+        # opt-in to the NVFP4 Thinker, leaving ordinary launch plans unchanged.
+        inherited_dual_row = os.environ.get("ORA_THINKER_DUAL_ROW_FP4") == "1"
+        if inherited_dual_row:
+            profile_env["ORA_THINKER_DUAL_ROW_FP4"] = "0"
         py_bin = python_executable or sys.executable
         cross_gpu_gdn = self.thinker.enabled and self.gdn_bridge.gdn_mode != "off"
         base_pythonpath = _serving_pythonpath(ora_serve_script, preview)
@@ -809,6 +821,8 @@ class DeploymentConfig:
                 thinker_env["ORA_VISION_PEER_SOCKET"] = actor_env["ORA_VISION_PEER_SOCKET"]
                 thinker_env["ORA_VISION_PEER_SERVER"] = "1"
             if self.thinker.precision == "nvfp4":
+                if self.thinker.dual_row_fp4 or inherited_dual_row:
+                    thinker_env["ORA_THINKER_DUAL_ROW_FP4"] = "1"
                 thinker_env["PLAYGROUND_PRECISION"] = "mixed"
                 thinker_env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = self.thinker.external_model_package
                 thinker_env["SGLANG_DISABLE_SILU_FP4_QUANT_FUSION"] = "1"
@@ -966,6 +980,7 @@ def load_deployment_config(
 
     thinker_cfg = ThinkerRoleConfig(
         max_text_tokens=thk_d.get("max_text_tokens"),
+        dual_row_fp4=thk_d.get("dual_row_fp4", False),
         **{flag: thk_d.get(flag, _PREVIEW_DEFAULTS[flag]) for flag in PREVIEW_KERNELS},
         enabled=bool(thk_d.get("enabled", True)),
         gpu_id=int(thk_d.get("gpu_id", 1)),

@@ -8,6 +8,8 @@ import json
 import logging
 import os
 from dataclasses import dataclass
+from functools import wraps
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -428,6 +430,131 @@ def uninstall_sglang_hook(modelopt_quant_module: Any) -> bool:
     modelopt_quant_module.fp4_gemm = modelopt_quant_module._ora_sm120_orig_fp4_gemm
     delattr(modelopt_quant_module, "_ora_sm120_orig_fp4_gemm")
     modelopt_quant_module._ora_sm120_static_dispatch_installed = False
+    return True
+
+
+_MID_BATCH_MAX_M = 128
+
+
+@dataclass(frozen=True)
+class DualRowFP4DispatchConfig:
+    min_m: int = 9
+    max_m: int = _MID_BATCH_MAX_M
+    enable_prefill: bool = False
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> DualRowFP4DispatchConfig:
+        env = os.environ if env is None else env
+        return cls(
+            min_m=int(env.get("ORA_DUAL_ROW_FP4_MIN_M", cls.min_m)),
+            max_m=int(env.get("ORA_DUAL_ROW_FP4_MAX_M", cls.max_m)),
+            enable_prefill=env.get("ORA_DUAL_ROW_FP4_PREFILL") == "1",
+        )
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.min_m <= self.max_m <= _MID_BATCH_MAX_M:
+            raise ValueError("Invalid dual-row FP4 mid-batch range")
+
+    def eligible(self, m: int, n: int, k: int) -> bool:
+        return (
+            (self.min_m <= m <= self.max_m or (self.enable_prefill and m > _MID_BATCH_MAX_M))
+            and n > 0 and n % 128 == 0
+            and k > 0 and k % 64 == 0
+        )
+
+
+def _load_dual_row_fp4_provider(module: Any, spec: str) -> Callable[..., Any] | None:
+    if not spec:
+        return getattr(module, "dual_row_fp4_gemm", None)
+    name, _, attr = spec.partition(":")
+    if not attr.isidentifier() or not all(part.isidentifier() for part in name.split(".")):
+        raise ValueError("Expected a module:callable for ORA_DUAL_ROW_FP4_MODULE")
+    return getattr(import_module(name), attr)
+
+
+_DUAL_ROW_FP4_DEFAULT_STATS = {
+    "hits": 0,
+    "fallbacks": 0,
+    "mid_batch_hits": 0,
+    "prefill_hits": 0,
+    "provider_errors": 0,
+    "active": False,
+}
+
+
+def get_dual_row_fp4_stats(modelopt_quant_module: Any) -> dict[str, int | bool]:
+    return getattr(modelopt_quant_module, "_ora_dual_row_fp4_stats", _DUAL_ROW_FP4_DEFAULT_STATS).copy()
+
+
+# The provider receives the original fp4_gemm call, including packed weights and scales.
+# It must leave the operands untouched and return None for unsupported layouts.
+def install_dual_row_fp4_thinker_hook(
+    modelopt_quant_module: Any,
+    *,
+    provider_fn: Callable[..., Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    src = os.environ if env is None else env
+    if src.get("ORA_THINKER_DUAL_ROW_FP4") != "1":
+        return False
+    orig_fp4_gemm = getattr(modelopt_quant_module, "fp4_gemm", None)
+    if not callable(orig_fp4_gemm):
+        return False
+    installed = getattr(modelopt_quant_module, "_ora_dual_row_fp4_hook", None)
+    if installed is not None:
+        return orig_fp4_gemm is installed
+
+    try:
+        config = DualRowFP4DispatchConfig.from_env(src)
+        if provider_fn is None:
+            spec = src.get("ORA_DUAL_ROW_FP4_MODULE", "").strip()
+            provider_fn = _load_dual_row_fp4_provider(modelopt_quant_module, spec)
+    except Exception as exc:
+        logger.warning("Skipping dual-row residual FP4 dispatch (%s)", type(exc).__name__)
+        return False
+    if not callable(provider_fn):
+        return False
+
+    stats = _DUAL_ROW_FP4_DEFAULT_STATS.copy()
+    stats["active"] = True
+
+    @wraps(orig_fp4_gemm)
+    def _dual_row_fp4_gemm(*args, **kwargs):
+        # Read only the routing arguments. Preserve the caller's exact signature on both paths.
+        x = args[0] if args else kwargs.get("input")
+        n = args[6] if len(args) > 6 else kwargs.get("out_features")
+        mode = args[7] if len(args) > 7 else kwargs.get("quant_mode", "w4a4")
+        try:
+            m, packed_k = x.shape
+            eligible = mode == "w4a4" and config.eligible(m, n, packed_k * 2)
+        except (AttributeError, TypeError, ValueError):
+            eligible = False
+        if eligible:
+            try:
+                result = provider_fn(*args, **kwargs)
+            except Exception:
+                stats["provider_errors"] += 1
+                result = None
+            if result is not None:
+                stats["hits"] += 1
+                stats["prefill_hits" if m > _MID_BATCH_MAX_M else "mid_batch_hits"] += 1
+                return result
+        stats["fallbacks"] += 1
+        return orig_fp4_gemm(*args, **kwargs)
+
+    modelopt_quant_module._ora_dual_row_fp4_stats = stats
+    modelopt_quant_module._ora_dual_row_fp4_hook = _dual_row_fp4_gemm
+    modelopt_quant_module.fp4_gemm = _dual_row_fp4_gemm
+    return True
+
+
+def uninstall_dual_row_fp4_thinker_hook(modelopt_quant_module: Any) -> bool:
+    hook = getattr(modelopt_quant_module, "_ora_dual_row_fp4_hook", None)
+    if hook is None or getattr(modelopt_quant_module, "fp4_gemm", None) is not hook:
+        return False
+    modelopt_quant_module.fp4_gemm = hook.__wrapped__
+    del modelopt_quant_module._ora_dual_row_fp4_hook
+    modelopt_quant_module._ora_dual_row_fp4_stats["active"] = False
     return True
 
 

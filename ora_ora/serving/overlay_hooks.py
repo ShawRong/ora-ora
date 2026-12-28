@@ -984,6 +984,12 @@ def _patch_ora_sglang_mixed_models(module: Any) -> None:
     module._ora_ora_mixed_patched = True
 
 
+def _patch_dual_row_fp4(module: Any) -> None:
+    from ora_ora.serving.sm120_static_dispatch import install_dual_row_fp4_thinker_hook
+
+    install_dual_row_fp4_thinker_hook(module)
+
+
 def _install_opt_kernel_hooks() -> None:
     if _env_flag("ORA_VISION_GRAPH_FA4"):
         def _install_vision_fa4(module: Any) -> None:
@@ -1063,6 +1069,10 @@ def _install_opt_kernel_hooks() -> None:
             _wrap_runner("PrefillCudaGraphRunner"),
         )
         register_post_import_patch("ora_sglang_mixed.models", _patch_ora_sglang_mixed_models)
+
+    # Wrap the existing FP4 dispatch so decode and provider misses retain its behavior.
+    if os.environ.get("ORA_THINKER_DUAL_ROW_FP4") == "1":
+        register_post_import_patch("sglang.srt.layers.quantization.modelopt_quant", _patch_dual_row_fp4)
 
     register_post_import_patch("action_head", _patch_action_head_module)
     register_post_import_patch("dflash_gpu_chain", _patch_dflash_gpu_chain_module)
