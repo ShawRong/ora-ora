@@ -1184,7 +1184,11 @@ def _patch_vision_peer_scheduler(module: Any) -> None:
                 if active and self.is_fully_idle():
                     busy.close()
                     active = False
-                return on_idle(*a, **kw)
+                ret = on_idle(*a, **kw)
+                # Yield the GIL briefly while SGLang is fully idle so VisionPeerServer isn't starved.
+                if not active:
+                    time.sleep(0.0005)
+                return ret
 
             self.run_batch, self.on_idle = run_busy, resume_if_idle
             try:
