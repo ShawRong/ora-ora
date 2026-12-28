@@ -9,6 +9,7 @@ against FlashInfer cute-dsl, zero global workspace, and zero global atomics.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,10 @@ from typing import Any
 _EXT: Any = None
 
 
-def _cache_build_dir() -> Path:
+def _cache_build_dir(src: Path) -> Path:
     cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    build_dir = cache_root / "ora_ora_kernels" / "w4a4_decode_sm120"
+    tag = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    build_dir = cache_root / "ora_ora_kernels" / f"w4a4_decode_sm120_{tag}"
     build_dir.mkdir(parents=True, exist_ok=True)
     return build_dir
 
@@ -29,7 +31,7 @@ def _get_ext() -> Any:
         from torch.utils.cpp_extension import load
 
         src = Path(__file__).resolve().parent / "w4a4_decode_sm120.cu"
-        build_dir = _cache_build_dir()
+        build_dir = _cache_build_dir(src)
         saved_arch = os.environ.get("TORCH_CUDA_ARCH_LIST")
         try:
             os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0a")
@@ -53,10 +55,10 @@ def preallocate_scratch(device: Any = None, **_kwargs: Any) -> None:
     _get_ext()
 
 
-def _select_k_warps(n: int, k: int) -> int:
+def _select_k_warps(n: int, k: int, m: int = 1) -> int:
     total_bk = k // 256
     if n >= 12288:
-        return 1
+        return 2 if (m >= 9 and total_bk >= 2) else 1
     n_ctas = max(n // 16, 1)
     if n_ctas <= 384 and total_bk >= 12:
         return 6
@@ -109,9 +111,9 @@ def w4a4_decode_mm_fp4_sm120(
         nw = 8 if n >= 8192 else 16
         return ext.w4a4_decode_m1_sm120(a_fp4, b_nk, a_sf, b_sf_c, alpha, out, nw)
 
-    if common_ok and 2 <= m <= 8 and k >= 256 and (k % 256) == 0:
+    if common_ok and 2 <= m <= 16 and k >= 256 and (k % 256) == 0:
         ext = _get_ext()
-        kw = _select_k_warps(n, k)
+        kw = _select_k_warps(n, k, m)
         return ext.w4a4_decode_kwarps_sm120(a_fp4, b_nk, a_sf, b_sf_c, alpha, out, kw)
 
     import flashinfer

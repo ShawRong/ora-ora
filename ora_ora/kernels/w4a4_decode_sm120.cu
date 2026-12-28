@@ -416,6 +416,242 @@ __global__ void w4a4_decode_v6_kwarps_sm120_kernel(
     }
 }
 
+/*
+ * Production Kernel 3 (v6-M16): ZERO-WORKSPACE, ZERO-ATOMIC, WEIGHT-REUSE DUAL-MMA
+ *                               `ld.global.nc.L1::no_allocate.L2::256B` -> 2x `m16n8k64` (9 <= M <= 16)!
+ * - Loads each B[16x256] weight tile ONCE into SMEM + registers (ldmatrix_x4) and executes TWO
+ *   back-to-back `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` instructions
+ *   for A rows [0..7] and A rows [8..15], reusing weights & weight scales with ZERO extra weight traffic.
+ * - Eliminates global Split-K workspace & atomics; reduction fits inside the exact same SmemUnion.
+ * - Preserves bit-exact strict W4A4 NVFP4 precision for DFlash2 M=16 verification on SM120.
+ */
+template <int K_WARPS>
+__global__ void w4a4_decode_v6_kwarps_m16_sm120_kernel(
+    const uint8_t* __restrict__ a_fp4,
+    const uint8_t* __restrict__ b_fp4,
+    const uint32_t* __restrict__ a_sf_u32,
+    const uint32_t* __restrict__ b_sf_u32,
+    const float* __restrict__ alpha_ptr,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int K
+) {
+    union SmemUnion {
+        uint32_t w[K_WARPS][16][32];
+        float    red[K_WARPS][32][8];
+    };
+    __shared__ SmemUnion smem;
+
+    const int kw = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int group = lane >> 2;
+    const int quarter = lane & 3;
+
+    const int tile128 = blockIdx.x >> 3;
+    const int slot8 = blockIdx.x & 7;
+    if ((tile128 << 7) >= N) return;
+
+    const int k_groups = K >> 6;
+    const int total_bk = K >> 8;
+    const int bk_per_w = (total_bk + K_WARPS - 1) / K_WARPS;
+    const int bk_start = kw * bk_per_w;
+    const int bk_end = min(bk_start + bk_per_w, total_bk);
+
+    const size_t k_u4_stride = static_cast<size_t>(K >> 5);
+    const uint4* b_u4_base = reinterpret_cast<const uint4*>(b_fp4);
+
+    const int ld_r0 = lane >> 3;
+    const int ld_c = lane & 7;
+    const uint4* bp0 = b_u4_base + static_cast<size_t>(warp16_global_row(tile128, slot8, ld_r0 +  0)) * k_u4_stride;
+    const uint4* bp1 = b_u4_base + static_cast<size_t>(warp16_global_row(tile128, slot8, ld_r0 +  4)) * k_u4_stride;
+    const uint4* bp2 = b_u4_base + static_cast<size_t>(warp16_global_row(tile128, slot8, ld_r0 +  8)) * k_u4_stride;
+    const uint4* bp3 = b_u4_base + static_cast<size_t>(warp16_global_row(tile128, slot8, ld_r0 + 12)) * k_u4_stride;
+    const int swz_c0 = ld_c ^ ((ld_r0 + 0) & 7);
+    const int swz_c1 = ld_c ^ ((ld_r0 + 4) & 7);
+
+    const int global_sf_row = warp16_global_row(tile128, slot8, group + ((lane & 1) << 3));
+    const int b_sf_base = (tile128 * (k_groups << 7)) + ((global_sf_row & 31) << 2) + ((global_sf_row >> 5) & 3);
+
+    const int a_row0 = group;
+    const int a_row1 = group + 8;
+    const bool a0_valid = (a_row0 < M);
+    const bool a1_valid = (a_row1 < M);
+    const uint4* a_base = reinterpret_cast<const uint4*>(a_fp4);
+    const uint4* a0_u4 = a0_valid ? (a_base + static_cast<size_t>(a_row0) * k_u4_stride) : nullptr;
+    const uint4* a1_u4 = a1_valid ? (a_base + static_cast<size_t>(a_row1) * k_u4_stride) : nullptr;
+    const int a0_sf_base = a0_valid ? (a_row0 << 2) : 0;
+    const int a1_sf_base = a1_valid ? (a_row1 << 2) : 0;
+
+    const int ldm_r = lane & 15;
+    const int ldm_h = lane >> 4;
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    if (bk_start < bk_end) {
+        int u4_0 = (bk_start << 3) + ld_c;
+        int kg_0 = bk_start << 2;
+        uint4 cur_w0 = ld_w_u4_256B(bp0 + u4_0);
+        uint4 cur_w1 = ld_w_u4_256B(bp1 + u4_0);
+        uint4 cur_w2 = ld_w_u4_256B(bp2 + u4_0);
+        uint4 cur_w3 = ld_w_u4_256B(bp3 + u4_0);
+        uint32_t cur_sb0 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((kg_0 + 0) << 7));
+        uint32_t cur_sb1 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((kg_0 + 1) << 7));
+        uint32_t cur_sb2 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((kg_0 + 2) << 7));
+        uint32_t cur_sb3 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((kg_0 + 3) << 7));
+
+        #pragma unroll 1
+        for (int bk = bk_start; bk < bk_end; ++bk) {
+            *reinterpret_cast<uint4*>(&smem.w[kw][ld_r0 +  0][swz_c0 << 2]) = cur_w0;
+            *reinterpret_cast<uint4*>(&smem.w[kw][ld_r0 +  4][swz_c1 << 2]) = cur_w1;
+            *reinterpret_cast<uint4*>(&smem.w[kw][ld_r0 +  8][swz_c0 << 2]) = cur_w2;
+            *reinterpret_cast<uint4*>(&smem.w[kw][ld_r0 + 12][swz_c1 << 2]) = cur_w3;
+
+            uint4 nxt_w0, nxt_w1, nxt_w2, nxt_w3;
+            uint32_t nxt_sb0 = 0, nxt_sb1 = 0, nxt_sb2 = 0, nxt_sb3 = 0;
+            if (bk + 1 < bk_end) {
+                int nu4 = ((bk + 1) << 3) + ld_c;
+                int nkg = (bk + 1) << 2;
+                nxt_w0 = ld_w_u4_256B(bp0 + nu4);
+                nxt_w1 = ld_w_u4_256B(bp1 + nu4);
+                nxt_w2 = ld_w_u4_256B(bp2 + nu4);
+                nxt_w3 = ld_w_u4_256B(bp3 + nu4);
+                nxt_sb0 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((nkg + 0) << 7));
+                nxt_sb1 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((nkg + 1) << 7));
+                nxt_sb2 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((nkg + 2) << 7));
+                nxt_sb3 = ld_sf_u32_256B(b_sf_u32 + b_sf_base + ((nkg + 3) << 7));
+            }
+            __syncwarp();
+
+            int au4 = (bk << 3) + quarter;
+            uint4 av0 = a0_valid ? ld_a_u4(a0_u4 + au4)     : make_uint4(0, 0, 0, 0);
+            uint4 av1 = a0_valid ? ld_a_u4(a0_u4 + au4 + 4) : make_uint4(0, 0, 0, 0);
+            uint32_t b0_0, b1_0, b0_1, b1_1, b0_2, b1_2, b0_3, b1_3;
+            transpose_u4_quad(av0, quarter, b0_0, b1_0, b0_1, b1_1);
+            transpose_u4_quad(av1, quarter, b0_2, b1_2, b0_3, b1_3);
+
+            uint4 hv0 = a1_valid ? ld_a_u4(a1_u4 + au4)     : make_uint4(0, 0, 0, 0);
+            uint4 hv1 = a1_valid ? ld_a_u4(a1_u4 + au4 + 4) : make_uint4(0, 0, 0, 0);
+            uint32_t h0_0, h1_0, h0_1, h1_1, h0_2, h1_2, h0_3, h1_3;
+            transpose_u4_quad(hv0, quarter, h0_0, h1_0, h0_1, h1_1);
+            transpose_u4_quad(hv1, quarter, h0_2, h1_2, h0_3, h1_3);
+
+            int kg0 = bk << 2;
+            uint32_t sa0  = a0_valid ? __ldg(a_sf_u32 + ((kg0 + 0) << 7) + a0_sf_base) : 0u;
+            uint32_t sa1  = a0_valid ? __ldg(a_sf_u32 + ((kg0 + 1) << 7) + a0_sf_base) : 0u;
+            uint32_t sa2  = a0_valid ? __ldg(a_sf_u32 + ((kg0 + 2) << 7) + a0_sf_base) : 0u;
+            uint32_t sa3  = a0_valid ? __ldg(a_sf_u32 + ((kg0 + 3) << 7) + a0_sf_base) : 0u;
+
+            uint32_t sah0 = a1_valid ? __ldg(a_sf_u32 + ((kg0 + 0) << 7) + a1_sf_base) : 0u;
+            uint32_t sah1 = a1_valid ? __ldg(a_sf_u32 + ((kg0 + 1) << 7) + a1_sf_base) : 0u;
+            uint32_t sah2 = a1_valid ? __ldg(a_sf_u32 + ((kg0 + 2) << 7) + a1_sf_base) : 0u;
+            uint32_t sah3 = a1_valid ? __ldg(a_sf_u32 + ((kg0 + 3) << 7) + a1_sf_base) : 0u;
+
+            uint32_t a0, a1, a2, a3;
+            ldmatrix_x4(a0, a1, a2, a3, &smem.w[kw][ldm_r][((0 + ldm_h) ^ (ldm_r & 7)) << 2]);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, b0_0, b1_0, cur_sb0, sa0,  c0, c1, c2, c3);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, h0_0, h1_0, cur_sb0, sah0, d0, d1, d2, d3);
+
+            ldmatrix_x4(a0, a1, a2, a3, &smem.w[kw][ldm_r][((2 + ldm_h) ^ (ldm_r & 7)) << 2]);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, b0_1, b1_1, cur_sb1, sa1,  c0, c1, c2, c3);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, h0_1, h1_1, cur_sb1, sah1, d0, d1, d2, d3);
+
+            ldmatrix_x4(a0, a1, a2, a3, &smem.w[kw][ldm_r][((4 + ldm_h) ^ (ldm_r & 7)) << 2]);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, b0_2, b1_2, cur_sb2, sa2,  c0, c1, c2, c3);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, h0_2, h1_2, cur_sb2, sah2, d0, d1, d2, d3);
+
+            ldmatrix_x4(a0, a1, a2, a3, &smem.w[kw][ldm_r][((6 + ldm_h) ^ (ldm_r & 7)) << 2]);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, b0_3, b1_3, cur_sb3, sa3,  c0, c1, c2, c3);
+            mma_nvfp4_m16n8k64(a0, a1, a2, a3, h0_3, h1_3, cur_sb3, sah3, d0, d1, d2, d3);
+            __syncwarp();
+
+            cur_w0 = nxt_w0; cur_w1 = nxt_w1; cur_w2 = nxt_w2; cur_w3 = nxt_w3;
+            cur_sb0 = nxt_sb0; cur_sb1 = nxt_sb1; cur_sb2 = nxt_sb2; cur_sb3 = nxt_sb3;
+        }
+    }
+
+    if constexpr (K_WARPS == 1) {
+        const float scale = *alpha_ptr;
+        const int out_r0 = warp16_global_row(tile128, slot8, group);
+        const int out_r1 = warp16_global_row(tile128, slot8, group + 8);
+        const int m0 = quarter << 1;
+        const int m1 = m0 + 1;
+        const int m2 = m0 + 8;
+        const int m3 = m1 + 8;
+        if (m0 < M) {
+            out[static_cast<size_t>(m0) * N + out_r0] = __float2bfloat16(c0 * scale);
+            out[static_cast<size_t>(m0) * N + out_r1] = __float2bfloat16(c2 * scale);
+        }
+        if (m1 < M) {
+            out[static_cast<size_t>(m1) * N + out_r0] = __float2bfloat16(c1 * scale);
+            out[static_cast<size_t>(m1) * N + out_r1] = __float2bfloat16(c3 * scale);
+        }
+        if (m2 < M) {
+            out[static_cast<size_t>(m2) * N + out_r0] = __float2bfloat16(d0 * scale);
+            out[static_cast<size_t>(m2) * N + out_r1] = __float2bfloat16(d2 * scale);
+        }
+        if (m3 < M) {
+            out[static_cast<size_t>(m3) * N + out_r0] = __float2bfloat16(d1 * scale);
+            out[static_cast<size_t>(m3) * N + out_r1] = __float2bfloat16(d3 * scale);
+        }
+    } else {
+        __syncthreads();
+        smem.red[kw][lane][0] = c0;
+        smem.red[kw][lane][1] = c1;
+        smem.red[kw][lane][2] = c2;
+        smem.red[kw][lane][3] = c3;
+        smem.red[kw][lane][4] = d0;
+        smem.red[kw][lane][5] = d1;
+        smem.red[kw][lane][6] = d2;
+        smem.red[kw][lane][7] = d3;
+        __syncthreads();
+
+        if (kw == 0) {
+            float s0 = smem.red[0][lane][0];
+            float s1 = smem.red[0][lane][1];
+            float s2 = smem.red[0][lane][2];
+            float s3 = smem.red[0][lane][3];
+            float s4 = smem.red[0][lane][4];
+            float s5 = smem.red[0][lane][5];
+            float s6 = smem.red[0][lane][6];
+            float s7 = smem.red[0][lane][7];
+            #pragma unroll
+            for (int w = 1; w < K_WARPS; ++w) {
+                s0 += smem.red[w][lane][0];
+                s1 += smem.red[w][lane][1];
+                s2 += smem.red[w][lane][2];
+                s3 += smem.red[w][lane][3];
+                s4 += smem.red[w][lane][4];
+                s5 += smem.red[w][lane][5];
+                s6 += smem.red[w][lane][6];
+                s7 += smem.red[w][lane][7];
+            }
+            const float scale = *alpha_ptr;
+            const int out_r0 = warp16_global_row(tile128, slot8, group);
+            const int out_r1 = warp16_global_row(tile128, slot8, group + 8);
+            const int m0 = quarter << 1;
+            const int m1 = m0 + 1;
+            const int m2 = m0 + 8;
+            const int m3 = m1 + 8;
+            if (m0 < M) {
+                out[static_cast<size_t>(m0) * N + out_r0] = __float2bfloat16(s0 * scale);
+                out[static_cast<size_t>(m0) * N + out_r1] = __float2bfloat16(s2 * scale);
+            }
+            if (m1 < M) {
+                out[static_cast<size_t>(m1) * N + out_r0] = __float2bfloat16(s1 * scale);
+                out[static_cast<size_t>(m1) * N + out_r1] = __float2bfloat16(s3 * scale);
+            }
+            if (m2 < M) {
+                out[static_cast<size_t>(m2) * N + out_r0] = __float2bfloat16(s4 * scale);
+                out[static_cast<size_t>(m2) * N + out_r1] = __float2bfloat16(s6 * scale);
+            }
+            if (m3 < M) {
+                out[static_cast<size_t>(m3) * N + out_r0] = __float2bfloat16(s5 * scale);
+                out[static_cast<size_t>(m3) * N + out_r1] = __float2bfloat16(s7 * scale);
+            }
+        }
+    }
+}
+
 void validate_common_nvfp4(
     const torch::Tensor& a_fp4,
     const torch::Tensor& b_fp4,
@@ -494,7 +730,7 @@ torch::Tensor w4a4_decode_kwarps_sm120(
     int M = static_cast<int>(a_fp4.size(0));
     int K = static_cast<int>(a_fp4.size(1)) * 2;
     int N = static_cast<int>(b_fp4.size(0));
-    TORCH_CHECK(M >= 1 && M <= 8, "w4a4_decode_kwarps_sm120 expects 1 <= M <= 8");
+    TORCH_CHECK(M >= 1 && M <= 16, "w4a4_decode_kwarps_sm120 expects 1 <= M <= 16");
     TORCH_CHECK(K >= 256 && (K % 256) == 0, "K must be a positive multiple of 256");
     TORCH_CHECK(N >= 128 && (N % 128) == 0, "N must be a positive multiple of 128");
 
@@ -507,13 +743,24 @@ torch::Tensor w4a4_decode_kwarps_sm120(
     auto* out_ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
 
     dim3 grid(N / 16), block(k_warps * 32);
-    switch (k_warps) {
-        case 1:  w4a4_decode_v6_kwarps_sm120_kernel<1><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
-        case 2:  w4a4_decode_v6_kwarps_sm120_kernel<2><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
-        case 4:  w4a4_decode_v6_kwarps_sm120_kernel<4><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
-        case 6:  w4a4_decode_v6_kwarps_sm120_kernel<6><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
-        case 8:  w4a4_decode_v6_kwarps_sm120_kernel<8><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
-        default: TORCH_CHECK(false, "k_warps must be in {1, 2, 4, 6, 8}");
+    if (M <= 8) {
+        switch (k_warps) {
+            case 1:  w4a4_decode_v6_kwarps_sm120_kernel<1><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 2:  w4a4_decode_v6_kwarps_sm120_kernel<2><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 4:  w4a4_decode_v6_kwarps_sm120_kernel<4><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 6:  w4a4_decode_v6_kwarps_sm120_kernel<6><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 8:  w4a4_decode_v6_kwarps_sm120_kernel<8><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            default: TORCH_CHECK(false, "k_warps must be in {1, 2, 4, 6, 8}");
+        }
+    } else {
+        switch (k_warps) {
+            case 1:  w4a4_decode_v6_kwarps_m16_sm120_kernel<1><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 2:  w4a4_decode_v6_kwarps_m16_sm120_kernel<2><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 4:  w4a4_decode_v6_kwarps_m16_sm120_kernel<4><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 6:  w4a4_decode_v6_kwarps_m16_sm120_kernel<6><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            case 8:  w4a4_decode_v6_kwarps_m16_sm120_kernel<8><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, alp_ptr, out_ptr, M, N, K); break;
+            default: TORCH_CHECK(false, "k_warps must be in {1, 2, 4, 6, 8}");
+        }
     }
     return out;
 }

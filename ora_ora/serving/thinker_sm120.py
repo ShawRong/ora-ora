@@ -127,7 +127,7 @@ def install_fp4(module: Any) -> bool:
             return None
         m, packed_k = input.shape
         n, k = out_features, packed_k * 2
-        decode = 1 <= m <= 8
+        decode = 1 <= m <= 16
         if decode:
             if n % 128 or k % (64 if m == 1 else 256):
                 return None

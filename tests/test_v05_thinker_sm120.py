@@ -221,22 +221,22 @@ class TestThinkerSM120(unittest.TestCase):
     def test_w4a4_preserves_transposed_weights_and_swizzled_scales(self):
         self.install(ORA_OPT_KERNELS="1")
         for n, k in ((24576, 4096), (4096, 12288)):
-            for m in (*range(1, 9), 64, 917):
+            for m in (*range(1, 9), 9, 12, 16, 64, 917):
                 args = _packed(m, n, k)
                 with self.subTest(m=m, n=n, k=k):
-                    if m <= 8:
+                    if m <= 16:
                         self.assertIs(self.moq.fp4_gemm(*args), self.w4decode.return_value)
                         self.w4decode.assert_called_with(*args[:5], b_is_transposed=True)
                     else:
                         self.assertIs(self.moq.fp4_gemm(*args, "w4a4"), self.w4prefill.return_value)
                         self.w4prefill.assert_called_with(*args[:5], out_dtype="bf16")
         stats = get_thinker_sm120_stats(self.moq)
-        self.assertEqual((stats["w4a4_decode_hits"], stats["w4a4_prefill_hits"]), (16, 4))
+        self.assertEqual((stats["w4a4_decode_hits"], stats["w4a4_prefill_hits"]), (22, 4))
         self.orig_gemm.assert_not_called()
 
     def test_w4a4_shape_boundaries_quant_mode_and_backend(self):
         self.install()
-        for args in (_packed(0), _packed(9), _packed(16), _packed(63), _packed(1, n=64),
+        for args in (_packed(0), _packed(17), _packed(32), _packed(63), _packed(1, n=64),
                      _packed(2, k=128), _packed(917, n=128), _packed(917, k=192),
                      (*_packed(1), "w4a16"), (*_packed(1)[:5], "fp16", 24576)):
             self.assertIs(self.moq.fp4_gemm(*args), self.orig_gemm.return_value)
@@ -497,7 +497,7 @@ class TestThinkerSM120(unittest.TestCase):
         self.assertIs(method.apply(layer, Tensor(917, 4096)), self.w4prefill.return_value)
         provider.side_effect = [None, RuntimeError("unsupported")]
         for _ in range(2):
-            self.assertIs(method.apply(layer, x), self.orig_gemm.return_value)
+            self.assertIs(method.apply(layer, x), self.w4decode.return_value)
         self.assertEqual(provider.call_count, 3)
         stats = dispatch.get_dual_row_fp4_stats(module)
         self.assertEqual((stats["hits"], stats["provider_errors"]), (1, 1))
