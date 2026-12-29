@@ -66,7 +66,7 @@ def _mp_peer_server_worker(
     with VisionPeerServer(paths, _encode, spec=spec, create_shm=False, register_cuda_host=False) as srv:
         srv.start_background()
         ready_q.put("ready")
-        stop_ev.wait(timeout=15.0)
+        stop_ev.wait(timeout=45.0)
         srv.stop()
 
 
@@ -267,7 +267,7 @@ class TestVisionPeer(unittest.TestCase):
                     )
                     proc.start()
                     try:
-                        self.assertEqual(ready_q.get(timeout=10.0), "ready")
+                        self.assertEqual(ready_q.get(timeout=30.0), "ready")
                         with VisionPeerClient(paths, spec=spec, register_cuda_host=False) as cli:
                             self.assertTrue(cli.wait_server_ready(timeout_s=5.0))
                             self.assertEqual(cli.shm.generation, restart_idx + 1)

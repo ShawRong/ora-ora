@@ -669,11 +669,13 @@ class TestAntiStallAndSampling(unittest.TestCase):
         self.noise[24] = 100
         self.assertEqual(self.pick(), self.allowed[24])
 
+        self.noise.zero_()
         self.guard(self.allowed[0])
         self.noise[0], self.noise[25], self.noise[26] = 1000, 100, 1e9
         self.assertEqual(self.pick(), self.allowed[25])
         self.assertEqual(self.runner._guard_fired.item(), 1)
 
+        self.noise.zero_()
         self.runner._guard_fired.zero_()
         self.guard(self.allowed[26])
         self.assertEqual(self.pick(), self.allowed[0])
@@ -1047,6 +1049,7 @@ class TestFixedPrefix(unittest.TestCase):
         self.assertIsNone(self.runner._fixed)
         self.assertEqual(self.runner.diagnostics()["prefix_invariant_reuses"], 0)
 
+        self.peer.close.reset_mock()
         self.capture(capacity=13 + 7 + actor._LIVE_ROWS + 7)
         self.inject()
         self.inject()
